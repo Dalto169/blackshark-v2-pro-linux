@@ -1,0 +1,2117 @@
+#!/usr/bin/env python3
+"""SharkControl: a settings app + tray battery indicator for the
+Razer BlackShark V2 Pro 2.4 (USB 1532:0555). Tested on headset firmware 2.6.
+
+Talks to the dongle directly over hidraw (no kernel driver). The protocol was
+reverse-engineered by the OpenRazer community (openrazer PR #2862). Every
+setting it can change was tested on real hardware first: EQ presets and the
+Custom curve, mic monitoring (1-15), auto power-off and Bluetooth DND.
+
+  sharkcontrol          open the window (and tray icon)
+  sharkcontrol --tray   start in the tray only (used at login)
+
+SPDX-License-Identifier: GPL-2.0-or-later
+"""
+import glob, math, os, queue, random, select, sys, threading, time
+
+from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QAction, QColor, QFont, QFontMetricsF, QIcon, QLinearGradient,
+                         QPainter, QPainterPath, QPen, QPixmap, QRadialGradient)
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QCheckBox, QComboBox, QDialog,
+                             QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout,
+                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                             QMenu, QMessageBox, QPushButton, QSizePolicy, QSlider,
+                             QSystemTrayIcon, QVBoxLayout, QWidget)
+
+# ============================================================================
+# Device
+# ============================================================================
+
+HID_MATCH = "HID_ID=0003:00001532:00000555"
+Q_FW, Q_PRESET, Q_EQ, Q_ST_ON, Q_ST_LVL = 0x02, 0x13, 0x15, 0x18, 0x19
+Q_BATTERY, Q_DND, Q_CHARGING, Q_IDLE, Q_MUTE = 0x21, 0x27, 0x2A, 0x2C, 0x55
+SET_ST_ON, SET_ST_LVL = 0x98, 0x99
+ST_MAX = 15          # headset caps mic monitoring at 15 (tested: 16+ reads back as 15)
+LOW = 15
+
+PRESET_NAMES = {0x07: "Game", 0x08: "Music", 0x09: "Movie", 0xFF: "Custom",
+                0xFA: "Esports 1", 0xFE: "Esports 2", 0xFB: "Esports 3",
+                0xFD: "Esports 4", 0xFC: "Esports 5"}
+EQ_BANDS = ("31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
+EQ_MIN, EQ_MAX = -12, 12
+EQ_BACKUP = os.path.expanduser("~/.local/share/sharkcontrol/eq-backup-original.json")
+
+# ============================================================================
+# Settings (appearance) and profiles, stored in ~/.config/sharkcontrol/
+# ============================================================================
+import json
+
+CONF_DIR = os.path.expanduser("~/.config/sharkcontrol")
+SETTINGS_FILE = os.path.join(CONF_DIR, "settings.json")
+PROFILES_FILE = os.path.join(CONF_DIR, "profiles.json")
+
+def _g4(t):
+    """4-stop glossy vertical gradient for stylesheets."""
+    return (f"qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {t[0]}, stop:0.5 {t[1]}, "
+            f"stop:0.51 {t[2]}, stop:1 {t[3]})")
+
+
+AERO_UI = dict(
+    font='"Segoe UI", "Frutiger", "Myriad Pro", "Noto Sans", sans-serif',
+    text="#0b3d63", dim="#234e6c", title="#ffffff", glow=(0, 35, 80, 230), footer="#ffffff",
+    panel=((255, 255, 255, 200), (255, 255, 255, 125), (255, 255, 255, 85), (230, 248, 255, 140)),
+    panel_border="rgba(255,255,255,220)", radius=20, btn_radius=17, pill_radius=12,
+    btn=("#d4f3ff", "#62c8f6", "#2a9fe0", "#77d6ff", "#1a6fa3", "#ffffff"),
+    btn_hover=("#e6f9ff", "#84d6fa", "#3fb0ec", "#95e1ff"),
+    btn_pressed=("#5cbbe8", "#1f86c4", "#1f86c4", "#4fb7ea"),
+    pill=("#ffffff", "#e4f4fc", "#d2ecf9", "#eef9ff", "rgba(20,90,140,90)", "#0b3d63"),
+    pill_hover=("#ffffff", "#f0faff", "#dff2fc", "#ffffff"),
+    chip=("#9be6ff", "#33aee8", "#1d96d6", "#5cc8f5"), chip_text="#ffffff",
+    groove=("rgba(255,255,255,220)", "rgba(175,210,230,220)", "rgba(20,90,140,110)"),
+    handle=("#ffffff", "#bfe9ff", "#2a9fe0", "#1a6fa3"),
+    list_bg=(255, 255, 255, 110), list_hover="rgba(255,255,255,150)",
+    dialog=("#f6fcff", "#d3ecf9"), input_bg="#ffffff", input_text="#0b3d63",
+    eq_ink="#0b3d63", eq_bg=((255, 255, 255, 120), (200, 235, 250, 90)), eq_grid=(20, 90, 140),
+    curve="#1288d6", curve_fill=(60, 190, 255),
+    sw_off=("#f4f8fb", "#cfdbe3", "#b9c8d2", "#dfe8ee", "#8aa0ae", "#5b7383"),
+)
+CYBER_UI = dict(
+    font='"Orbitron", "Rajdhani", "JetBrains Mono", "Hack", "DejaVu Sans Mono", monospace',
+    text="#f2fbff", dim="#a9c8e8", h2="#ff4fe0", title="#00f0ff", glow=(0, 240, 255, 230), footer="#00f0ff",
+    footer_bg="rgba(5,0,15,190)",
+    panel=((22, 5, 45, 205), (16, 3, 34, 200), (16, 3, 34, 200), (10, 0, 24, 215)),
+    panel_border="rgba(0,240,255,170)", radius=3, btn_radius=2, pill_radius=2,
+    btn=("#2a0a4a", "#1d0738", "#1d0738", "#2a0a4a", "#ff2bd6", "#ffb3f2"),
+    btn_hover=("#3d0f66", "#2c0a52", "#2c0a52", "#3d0f66"),
+    btn_pressed=("#0d0220", "#0d0220", "#0d0220", "#0d0220"),
+    pill=("#14062a", "#14062a", "#14062a", "#14062a", "rgba(0,240,255,150)", "#9fefff"),
+    pill_hover=("#22094a", "#22094a", "#22094a", "#22094a"),
+    chip=("#ff2bd6", "#c21aa5", "#c21aa5", "#ff2bd6"), chip_text="#ffffff",
+    groove=("#1a0633", "#1a0633", "rgba(0,240,255,160)"),
+    handle=("#ffffff", "#9fefff", "#00b8d4", "#00f0ff"),
+    list_bg=(14, 3, 30, 210), list_hover="rgba(0,240,255,40)",
+    dialog=("#14042e", "#07000f"), input_bg="#0d0220", input_text="#e6f7ff",
+    eq_ink="#9fefff", eq_bg=((20, 4, 42, 170), (8, 0, 22, 170)), eq_grid=(0, 240, 255),
+    curve="#ff2bd6", curve_fill=(255, 43, 214),
+    sw_off=("#1a0633", "#1a0633", "#1a0633", "#1a0633", "#5a3d7a", "#8f7aa8"),
+)
+SYNTH_UI = dict(CYBER_UI, h2="#ffcc33", title="#ff6ec7", glow=(255, 110, 199, 230), footer="#ffcc33",
+                panel_border="rgba(255,110,199,170)", dim="#dcbde8", eq_ink="#ffd3f0",
+                pill=("#1c0733", "#1c0733", "#1c0733", "#1c0733", "rgba(255,110,199,150)", "#ffd3f0"),
+                btn=("#3a0b52", "#2a0840", "#2a0840", "#3a0b52", "#ffcc33", "#ffe699"),
+                handle=("#ffffff", "#ffe699", "#ff9a3c", "#ffcc33"),
+                groove=("#2a0840", "#2a0840", "rgba(255,110,199,160)"),
+                chip=("#ff9a3c", "#ff5e9a", "#ff5e9a", "#ff9a3c"),
+                curve="#ffcc33", curve_fill=(255, 204, 51), eq_grid=(255, 110, 199))
+MIDNIGHT_UI = dict(
+    font='"Inter", "Noto Sans", "Segoe UI", sans-serif',
+    text="#e6edf3", dim="#9aa7b6", title="#ffffff", glow=(0, 0, 0, 160), footer="#c9d3dd",
+    footer_bg="rgba(28,34,44,220)",
+    panel=((28, 34, 44, 235),) * 4, panel_border="rgba(255,255,255,22)",
+    radius=14, btn_radius=10, pill_radius=8,
+    btn=("#2d3642",) * 4 + ("#3d4856", "#e6edf3"),
+    btn_hover=("#36414f",) * 4, btn_pressed=("#232a34",) * 4,
+    pill=("#232a34",) * 4 + ("#3d4856", "#c9d3dd"), pill_hover=("#2d3642",) * 4,
+    chip=("#3d4856",) * 4, chip_text="#e6edf3", chip_border="rgba(255,255,255,30)",
+    groove=("#2d3642", "#2d3642", "#3d4856"), handle=("#ffffff", "#e6edf3", "#c9d3dd", "#8b98a8"),
+    list_bg=(20, 25, 32, 230), list_hover="rgba(255,255,255,15)",
+    dialog=("#1b2129", "#161b22"), input_bg="#0f1419", input_text="#e6edf3",
+    eq_ink="#c9d3dd", eq_bg=((20, 25, 32, 220), (20, 25, 32, 220)), eq_grid=(255, 255, 255),
+    curve="#58a6ff", curve_fill=(88, 166, 255),
+    sw_off=("#2d3642",) * 4 + ("#3d4856", "#8b98a8"),
+)
+LIGHT_UI = dict(
+    font='"Inter", "Noto Sans", "Segoe UI", sans-serif',
+    text="#1f2933", dim="#4b5563", title="#111827", glow=(255, 255, 255, 200), footer="#334155",
+    footer_bg="rgba(255,255,255,230)",
+    panel=((255, 255, 255, 245),) * 4, panel_border="rgba(15,23,42,25)",
+    radius=14, btn_radius=10, pill_radius=8,
+    btn=("#ffffff", "#f3f5f8", "#f3f5f8", "#ffffff", "#cbd5e1", "#1f2933"),
+    btn_hover=("#f8fafc",) * 4, btn_pressed=("#e2e8f0",) * 4,
+    pill=("#ffffff",) * 4 + ("#d0d7e0", "#334155"), pill_hover=("#f1f5f9",) * 4,
+    chip=("#e2e8f0",) * 4, chip_text="#1f2933", chip_border="rgba(15,23,42,20)",
+    groove=("#e2e8f0", "#e2e8f0", "#cbd5e1"), handle=("#ffffff", "#ffffff", "#f1f5f9", "#94a3b8"),
+    list_bg=(248, 250, 252, 255), list_hover="rgba(15,23,42,8)",
+    dialog=("#ffffff", "#f3f5f8"), input_bg="#ffffff", input_text="#1f2933",
+    eq_ink="#334155", eq_bg=((248, 250, 252, 255), (241, 245, 249, 255)), eq_grid=(15, 23, 42),
+    curve="#2563eb", curve_fill=(37, 99, 235),
+    sw_off=("#e2e8f0",) * 4 + ("#cbd5e1", "#64748b"),
+)
+
+THEMES = {
+    # --- Frutiger Aero ---
+    "Aero Sky":    dict(kind="aero", accent="Green", sky=("#0f7cc9", "#6cc8f5", "#e9f9ff"), sun=(255, 255, 235),
+                        hills=(("#a6ec6a", "#3e9f3c"), ("#74d146", "#1c6f2a")), stars=False),
+    "Aero Aqua":   dict(kind="aero", accent="Teal", sky=("#006d7a", "#38c6c9", "#d9fbf6"), sun=(230, 255, 250),
+                        hills=(("#7fe3c8", "#1f9a86"), ("#4cc9b0", "#0d6b63")), stars=False),
+    "Aero Sunset": dict(kind="aero", accent="Orange", sky=("#5b2a86", "#f0768b", "#ffd9a0"), sun=(255, 236, 200),
+                        hills=(("#c7d96a", "#5e8f2e"), ("#8fb84a", "#3a5f1f")), stars=False),
+    "Aero Night":  dict(kind="aero", accent="Blue", sky=("#050b2e", "#123a7a", "#3f86c4"), sun=(200, 225, 255),
+                        hills=(("#3f7f5a", "#163b2a"), ("#2c6446", "#0b2618")), stars=True),
+    # --- Other styles ---
+    "Cyberpunk":   dict(kind="cyber", accent="Neon Pink", sky=("#05000f", "#1a0040", "#3a0a5c"), stars=True,
+                        grid="#00f0ff", floor=("#14002b", "#05000f"), city=("#1c0838", "#0c0220"), ui=CYBER_UI),
+    "Synthwave":   dict(kind="cyber", accent="Orange", sky=("#0d0221", "#3b0a5c", "#ff4f8b"), stars=True,
+                        grid="#ff6ec7", floor=("#2a0845", "#0d0221"), synth_sun=("#ffe066", "#ff2e88"), ui=SYNTH_UI),
+    "Midnight":    dict(kind="flat", accent="Blue", sky=("#0b0f14", "#111823", "#161b22"), blob_alpha=45,
+                        ui=MIDNIGHT_UI),
+    "Clean Light": dict(kind="flat", accent="Blue", sky=("#f8fafc", "#eef2f7", "#e2e8f0"), blob_alpha=35,
+                        ui=LIGHT_UI),
+}
+AERO_THEMES = [k for k, v in THEMES.items() if v["kind"] == "aero"]
+# glossy gradient: top, mid-high, mid-low, bottom, border
+ACCENTS = {
+    "Green":     ("#c8f7a0", "#5cc93a", "#3aa92a", "#8ae25e", "#2b7f1f"),
+    "Blue":      ("#c6efff", "#4fb8ee", "#1d96d6", "#7fd6ff", "#1a6fa3"),
+    "Cyan":      ("#c8fbff", "#22d3ee", "#06b6d4", "#67e8f9", "#0e7490"),
+    "Teal":      ("#c6f7ec", "#2bc4a0", "#14a085", "#6fe0c4", "#0b6b58"),
+    "Purple":    ("#e4d4ff", "#a477f0", "#8452d9", "#c3a4ff", "#5b2fa3"),
+    "Pink":      ("#ffd0e8", "#f070b0", "#d94b94", "#ff9fce", "#a3336b"),
+    "Neon Pink": ("#ffd6f6", "#ff2bd6", "#d10fb0", "#ff7ae6", "#8a0a73"),
+    "Red":       ("#ffc9c9", "#f2545b", "#d7263d", "#ff8a8a", "#8f1d2c"),
+    "Orange":    ("#ffe2b8", "#f7a23a", "#e0821a", "#ffc275", "#a35a12"),
+    "Yellow":    ("#fff4b8", "#f5c518", "#e0a800", "#ffe066", "#8a6d00"),
+    "Mono":      ("#f5f5f5", "#9ca3af", "#6b7280", "#d1d5db", "#374151"),
+}
+DEFAULTS = dict(theme="Aero Sky", accent="Green", animate=True, bubbles=True, bubble_count=20,
+                rays=True, hills=True, glass=100)
+
+
+def _load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+SETTINGS = dict(DEFAULTS, **{k: v for k, v in _load_json(SETTINGS_FILE, {}).items() if k in DEFAULTS})
+if SETTINGS["theme"] not in THEMES:
+    SETTINGS["theme"] = DEFAULTS["theme"]
+if SETTINGS["accent"] not in ACCENTS:
+    SETTINGS["accent"] = DEFAULTS["accent"]
+
+
+def save_settings():
+    _save_json(SETTINGS_FILE, SETTINGS)
+
+
+def load_profiles():
+    return _load_json(PROFILES_FILE, {})
+
+
+def save_profiles(p):
+    _save_json(PROFILES_FILE, p)
+
+
+def accent():
+    return ACCENTS[SETTINGS["accent"]]
+
+
+def ui():
+    return dict(AERO_UI, **THEMES[SETTINGS["theme"]].get("ui", {}))
+
+
+def dynamic_style():
+    """Everything colour-related, built from the chosen theme + accent + glass level."""
+    a, u = accent(), ui()
+    k = SETTINGS["glass"] / 100
+
+    def rgba(c):
+        # the glass slider can't go so clear that panel text becomes hard to read
+        return f"rgba({c[0]},{c[1]},{c[2]},{max(int(c[3] * 0.7), min(255, int(c[3] * k)))})"
+    pn, bt, pl, gr, hd = u["panel"], u["btn"], u["pill"], u["groove"], u["handle"]
+    acc = _g4(a)
+    return f"""
+* {{ font-family: {u['font']}; color: {u['text']}; }}
+QLabel#dim {{ color: {u['dim']}; }}
+QLabel#h2 {{ color: {u.get('h2', u['text'])}; }}
+QLabel#value {{ color: {u['text']}; }}
+QLabel#title {{ color: {u['title']}; font-size: 28px; font-weight: 800; }}
+QLabel#footer {{ color: {u['footer']}; font-size: 12px; font-weight: 600; padding: 3px 10px;
+  border-radius: {min(10, u['radius'])}px; background: {u.get('footer_bg', 'rgba(0,40,80,110)')}; }}
+QFrame#glass {{ border: 1px solid {u['panel_border']}; border-radius: {u['radius']}px;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {rgba(pn[0])}, stop:0.47 {rgba(pn[1])},
+     stop:0.5 {rgba(pn[2])}, stop:1 {rgba(pn[3])}); }}
+QLabel#chip {{ color: {u['chip_text']}; border-radius: {min(11, u['radius'])}px;
+  border: 1px solid {u.get('chip_border', 'rgba(255,255,255,200)')}; background: {_g4(u['chip'])}; }}
+QPushButton {{ color: {bt[5]}; border: 1px solid {bt[4]}; border-radius: {u['btn_radius']}px; background: {_g4(bt)}; }}
+QPushButton:hover {{ background: {_g4(u['btn_hover'])}; }}
+QPushButton:pressed {{ background: {_g4(u['btn_pressed'])}; }}
+QPushButton:disabled {{ color: {u['dim']}; }}
+QPushButton#small {{ padding: 5px 14px; font-size: 12px; border-radius: {min(13, u['btn_radius'])}px; }}
+QPushButton#wide {{ padding: 6px 10px; font-size: 13px; border-radius: {min(15, u['btn_radius'])}px; }}
+QPushButton#pill {{ color: {pl[5]}; border: 1px solid {pl[4]}; border-radius: {u['pill_radius']}px; background: {_g4(pl)}; }}
+QPushButton#pill:hover {{ background: {_g4(u['pill_hover'])}; }}
+QPushButton#pill:checked {{ color: white; border: 1px solid {a[4]}; background: {acc}; }}
+QPushButton#pill:disabled {{ color: {u['dim']}; }}
+QSlider::groove:horizontal {{ border: 1px solid {gr[2]};
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {gr[0]}, stop:1 {gr[1]}); }}
+QSlider::sub-page:horizontal:enabled {{ border-radius: 5px; border: 1px solid {a[4]}; background: {acc}; }}
+QSlider::handle:horizontal:enabled {{ border: 1px solid {hd[3]};
+  background: qradialgradient(cx:0.4, cy:0.35, radius:0.75, fx:0.35, fy:0.25, stop:0 {hd[0]}, stop:0.45 {hd[1]}, stop:1 {hd[2]}); }}
+QListWidget {{ background: {rgba(u['list_bg'])}; border: 1px solid {u['panel_border']};
+  border-radius: {max(2, u['radius'] - 8)}px; padding: 4px; outline: none; font-size: 13px; font-weight: 600; }}
+QListWidget::item {{ padding: 6px 8px; border-radius: {max(2, u['radius'] - 11)}px; }}
+QListWidget::item:hover {{ background: {u['list_hover']}; }}
+QListWidget::item:selected {{ color: white; background: {acc}; }}
+QDialog {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 {u['dialog'][0]}, stop:1 {u['dialog'][1]}); }}
+QComboBox, QLineEdit {{ padding: 5px 10px; border-radius: {max(2, u['pill_radius'] - 2)}px; border: 1px solid {pl[4]};
+  background: {u['input_bg']}; color: {u['input_text']}; min-width: 150px; }}
+QComboBox QAbstractItemView {{ background: {u['input_bg']}; color: {u['input_text']};
+  selection-background-color: {a[2]}; selection-color: white; }}
+QCheckBox {{ spacing: 8px; }}
+QMenu {{ background: {u['input_bg']}; color: {u['input_text']}; border: 1px solid {pl[4]}; padding: 4px; }}
+QMenu::item {{ padding: 5px 18px; }}
+QMenu::item:selected {{ background: {a[2]}; color: white; }}
+QToolTip {{ background: {u['input_bg']}; color: {u['input_text']}; border: 1px solid {pl[4]}; }}
+"""
+
+
+# ============================================================================
+# Device errors
+# ============================================================================
+
+class NoDongle(Exception): pass
+class NoPermission(Exception): pass
+class Unreachable(Exception): pass
+
+
+def find_node():
+    for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(d + "/device/uevent") as f:
+                ue = f.read().upper()
+            if HID_MATCH not in ue:
+                continue
+            with open(d + "/device/report_descriptor", "rb") as f:
+                desc = f.read()
+            if b"\x06\x00\xff" in desc and b"\x85\x02" in desc:
+                return "/dev/" + os.path.basename(d)
+        except OSError:
+            pass
+    return None
+
+
+class Device:
+    def __init__(self):
+        self.fd = None
+
+    def open(self):
+        if self.fd is not None:
+            return
+        node = find_node()
+        if not node:
+            raise NoDongle()
+        try:
+            self.fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+        except PermissionError:
+            raise NoPermission()
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    @staticmethod
+    def _frame(t, cmd, payload=b""):
+        b = bytearray(64)
+        b[0], b[1], b[2] = 0x02, 0x80, 8 + len(payload)
+        b[5], b[6], b[7] = ord("P"), ord("A"), 0x08
+        b[9], b[10], b[12] = t, cmd, len(payload)
+        b[13:13 + len(payload)] = payload
+        return bytes(b)
+
+    def _remote(self, on):
+        b = bytearray(64)
+        b[0], b[1], b[2] = 0x02, 0x80, 0x07
+        b[5], b[6], b[7] = ord("P"), ord("A"), 0x0E
+        b[9], b[10], b[11] = 0x02, 0xE1, 1 if on else 0
+        os.write(self.fd, bytes(b))
+        time.sleep(0.035)
+
+    def _drain(self):
+        while select.select([self.fd], [], [], 0)[0]:
+            try:
+                os.read(self.fd, 64)
+            except BlockingIOError:
+                return
+
+    def query(self, cmd):
+        self.open()
+        self._drain()
+        self._remote(True)
+        try:
+            for _ in range(3):
+                self._remote(True)
+                os.write(self.fd, self._frame(0x03, cmd))
+                end = time.monotonic() + 0.15
+                while (left := end - time.monotonic()) > 0:
+                    if not select.select([self.fd], [], [], left)[0]:
+                        break
+                    try:
+                        d = os.read(self.fd, 64)
+                    except BlockingIOError:
+                        continue
+                    if len(d) > 15 and d[0] == 2 and d[12] == cmd and d[13] == 1:
+                        return bytes(d[15:15 + min(d[14], len(d) - 15)])
+            raise Unreachable()
+        finally:
+            self._remote(False)
+
+    def qb(self, cmd):
+        p = self.query(cmd)
+        if not p:
+            raise Unreachable()
+        return p[0]
+
+    def write(self, cmd, val):
+        self.open()
+        self._remote(True)
+        self._remote(True)
+        os.write(self.fd, self._frame(0x04, cmd, bytes([val & 0xFF])))
+        self._remote(False)
+        time.sleep(0.1)
+
+    # -- high level -----------------------------------------------------------
+    def quick(self):
+        return dict(battery=self.qb(Q_BATTERY), charging=bool(self.qb(Q_CHARGING)),
+                    muted=bool(self.qb(Q_MUTE)))
+
+    def sidetone(self):
+        return dict(st_on=bool(self.qb(Q_ST_ON)), st_level=self.qb(Q_ST_LVL))
+
+    def full(self):
+        s = self.quick()
+        fw = self.query(Q_FW)
+        s["firmware"] = f"{fw[0]}.{fw[1]}" if len(fw) >= 2 else "?"
+        s.update(self.sidetone())
+        s["preset"] = self.qb(Q_PRESET)
+        s["eq"] = [b - 256 if b > 127 else b for b in self.query(Q_EQ)[:10]]
+        s["idle"] = self.qb(Q_IDLE)
+        s["dnd"] = bool(self.qb(Q_DND))
+        return s
+
+    def eq_state(self):
+        return dict(preset=self.qb(Q_PRESET),
+                    eq=[b - 256 if b > 127 else b for b in self.query(Q_EQ)[:10]])
+
+    def _apply_custom(self, bands=None):
+        """Synapse's apply sequence for the Custom slot (tested on this headset)."""
+        self.open()
+        self._remote(True)
+        self._remote(True)
+        os.write(self.fd, self._frame(0x03, 0x1E))                          # prep
+        self._remote(True)
+        os.write(self.fd, self._frame(0x04, 0x93, bytes([0xFF])))           # preset = Custom
+        self._remote(True)
+        os.write(self.fd, self._frame(0x04, 0x9D, bytes([0x01])))           # classic EQ family
+        if bands is not None:
+            self._remote(True)
+            os.write(self.fd, self._frame(0x0D, 0x95, bytes(b & 0xFF for b in bands)))
+        self._remote(True)
+
+    def set_preset(self, preset):
+        """Select an EQ preset (tested). Switching between the classic and Esports
+        families takes a second try, so repeat until the headset confirms it."""
+        flag = 0x02 if 0xFA <= preset <= 0xFE else 0x01
+        for _ in range(4):
+            self.open()
+            self._remote(True)
+            self._remote(True)
+            os.write(self.fd, self._frame(0x03, 0x1E))
+            self._remote(True)
+            os.write(self.fd, self._frame(0x04, 0x93, bytes([preset])))
+            self._remote(True)
+            os.write(self.fd, self._frame(0x04, 0x9D, bytes([flag])))
+            self._remote(True)
+            time.sleep(0.15)
+            if self.qb(Q_PRESET) == preset:
+                return dict(self.eq_state(), msg=f"Preset: {PRESET_NAMES.get(preset, '?')}")
+        return dict(self.eq_state(), msg="The headset didn't accept that preset, try again")
+
+    def apply_profile(self, name, p):
+        """Apply a saved profile using only the tested commands, then re-read everything."""
+        self.set_preset(int(p["preset"]))
+        if int(p["preset"]) == 0xFF and len(p.get("eq") or []) == 10:
+            self.set_eq(p["eq"])
+        self.set_sidetone(bool(p.get("st_on")), int(p.get("st_level") or 5))
+        self.set_idle(int(p.get("idle", 0)))
+        self.set_dnd(bool(p.get("dnd")))
+        s = self.full()
+        s["msg"] = f"Profile applied: {name}"
+        return s
+
+    def set_dnd(self, on):
+        """Bluetooth do-not-disturb (tested)."""
+        self.write(0xA7, 1 if on else 0)
+        return dict(dnd=bool(self.qb(Q_DND)))
+
+    def set_idle(self, minutes):
+        """Auto power-off: 0 = never, 15-60 minutes (tested)."""
+        minutes = 0 if not minutes else max(15, min(60, int(minutes)))
+        self.write(0xAC, minutes)
+        return dict(idle=self.qb(Q_IDLE))
+
+    def set_eq(self, bands):
+        """Write the Custom curve. Refuses unless Custom is already active, so no
+        other preset slot can be overwritten."""
+        bands = [max(EQ_MIN, min(EQ_MAX, int(round(b)))) for b in bands]
+        if self.qb(Q_PRESET) != 0xFF:
+            return dict(self.eq_state(), refused=True)
+        self._apply_custom(bands)
+        time.sleep(0.1)
+        self._apply_custom()      # latches the stored curve into the audio path
+        time.sleep(0.2)
+        return dict(self.eq_state(), msg="EQ saved")
+
+    def set_sidetone(self, on, level):
+        if on:
+            self.write(SET_ST_ON, 1)
+            self.write(SET_ST_LVL, max(1, min(ST_MAX, int(level))))
+        else:
+            self.write(SET_ST_ON, 0)
+        return self.sidetone()
+
+
+class Worker(QObject):
+    """One background thread owns the headset, so nothing ever talks to it twice at once."""
+    result = pyqtSignal(str, object)
+    link = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.q = queue.Queue()
+        self.dev = Device()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def submit(self, kind, fn):
+        self.q.put((kind, fn))
+
+    def _run(self):
+        while True:
+            kind, fn = self.q.get()
+            try:
+                data = fn(self.dev)
+                self.link.emit("ok")
+                self.result.emit(kind, data)
+            except Unreachable:
+                self.link.emit("off")
+            except NoPermission:
+                self.link.emit("noperm")
+            except (NoDongle, OSError):
+                self.dev.close()
+                self.link.emit("nodongle")
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                self.link.emit("error")
+
+
+# ============================================================================
+# Frutiger Aero drawing
+# ============================================================================
+
+def level_colors(pct):
+    if pct is None:
+        return QColor("#c9d6df"), QColor("#7f95a3")
+    if pct > 50:
+        return QColor("#b6f27c"), QColor("#2f9e2a")
+    if pct > 20:
+        return QColor("#ffe27a"), QColor("#e08a00")
+    return QColor("#ff9a8a"), QColor("#d0201a")
+
+
+def outlined_text(p, rect, text, font, fill="#ffffff", stroke=QColor(10, 60, 100, 170), width=3.0):
+    fm = QFontMetricsF(font)
+    x = rect.center().x() - fm.horizontalAdvance(text) / 2
+    y = rect.center().y() + (fm.ascent() - fm.descent()) / 2
+    path = QPainterPath()
+    path.addText(QPointF(x, y), font, text)
+    p.setPen(QPen(stroke, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(fill))
+    p.drawPath(path)
+
+
+def glossy_orb(p, c, r, top, bottom):
+    g = QRadialGradient(QPointF(c.x() - r * 0.3, c.y() - r * 0.4), r * 1.4)
+    g.setColorAt(0, top.lighter(115))
+    g.setColorAt(0.6, bottom)
+    g.setColorAt(1, bottom.darker(130))
+    p.setPen(QPen(QColor(255, 255, 255, 220), max(1.0, r * 0.06)))
+    p.setBrush(g)
+    p.drawEllipse(c, r, r)
+    hl = QLinearGradient(0, c.y() - r, 0, c.y())
+    hl.setColorAt(0, QColor(255, 255, 255, 230))
+    hl.setColorAt(1, QColor(255, 255, 255, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(hl)
+    p.drawEllipse(QRectF(c.x() - r * 0.7, c.y() - r * 0.92, r * 1.4, r * 0.95))
+
+
+def tray_icon(pct, charging):
+    S = 64
+    pm = QPixmap(S, S)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    top, bot = level_colors(pct)
+    glossy_orb(p, QPointF(32, 32), 30, top, bot)
+    label = "–" if pct is None else str(pct)
+    f = QFont("Sans")
+    f.setPixelSize(34 if len(label) <= 2 else 24)
+    f.setWeight(QFont.Weight.Black)
+    outlined_text(p, QRectF(0, -1 if not charging else -5, S, S), label, f, width=4)
+    if charging:
+        f2 = QFont("Sans"); f2.setPixelSize(16); f2.setWeight(QFont.Weight.Black)
+        outlined_text(p, QRectF(0, 40, S, 22), "⚡", f2, fill="#fff36b", width=2.5)
+    p.end()
+    return QIcon(pm)
+
+
+class AeroBackground(QWidget):
+    """Sky gradient, sun glow, light swoosh, glossy green hills and floating bubbles."""
+
+    def __init__(self):
+        super().__init__()
+        self.t = 0
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        srnd = random.Random(7)
+        self.stars = [(srnd.random(), srnd.random() * 0.6, 0.6 + srnd.random() * 1.4, srnd.random() * 6.3)
+                      for _ in range(110)]
+        self.apply_settings()
+
+    def apply_settings(self):
+        rnd = random.Random(67)
+        n = SETTINGS["bubble_count"] if SETTINGS["bubbles"] else 0
+        self.bubbles = [dict(x=rnd.random(), y=rnd.random(), r=5 + rnd.random() * 20,
+                             sp=0.0007 + rnd.random() * 0.0013, ph=rnd.random() * 6.3) for _ in range(n)]
+        if SETTINGS["animate"]:
+            self.timer.start(50)
+        else:
+            self.timer.stop()
+        self.update()
+
+    def _tick(self):
+        if not self.window().isVisible():
+            return
+        self.t += 1
+        for b in self.bubbles:
+            b["y"] -= b["sp"]
+            if b["y"] < -0.08:
+                b["y"], b["x"] = 1.08, random.random()
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+
+        th = THEMES[SETTINGS["theme"]]
+        if th["kind"] != "aero":
+            self._paint_other(p, w, h, th)
+            p.end()
+            return
+        sky = QLinearGradient(0, 0, 0, h)
+        sky.setColorAt(0, QColor(th["sky"][0]))
+        sky.setColorAt(0.45, QColor(th["sky"][1]))
+        sky.setColorAt(1, QColor(th["sky"][2]))
+        p.fillRect(self.rect(), sky)
+
+        if th["stars"]:
+            p.setPen(Qt.PenStyle.NoPen)
+            for sx, sy, sr, ph in self.stars:
+                a = 0.45 + 0.4 * math.sin(self.t * 0.06 + ph)
+                p.setBrush(QColor(255, 255, 255, int(255 * max(0.1, a))))
+                p.drawEllipse(QPointF(sx * w, sy * h), sr, sr)
+
+        sc = th["sun"]
+        sun = QRadialGradient(QPointF(w * 0.86, h * 0.06), w * 0.5)
+        sun.setColorAt(0, QColor(255, 255, 255, 235 if not th["stars"] else 150))
+        sun.setColorAt(0.2, QColor(sc[0], sc[1], sc[2], 110 if not th["stars"] else 50))
+        sun.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(self.rect(), sun)
+
+        # soft light rays from the sun
+        p.save()
+        if not SETTINGS["rays"]:
+            p.setOpacity(0)
+        p.translate(w * 0.86, h * 0.06)
+        p.rotate(self.t * 0.04)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(10):
+            p.rotate(36)
+            ray = QPainterPath()
+            ray.moveTo(0, 0)
+            ray.lineTo(w * 1.2, -w * 0.06)
+            ray.lineTo(w * 1.2, w * 0.06)
+            ray.closeSubpath()
+            p.setBrush(QColor(255, 255, 255, 18))
+            p.drawPath(ray)
+        p.restore()
+
+        # glossy swoosh
+        for k, a in ((0, 85), (1, 45)):
+            off = k * 0.06
+            sw = QPainterPath()
+            sw.moveTo(0, h * (0.52 + off))
+            sw.cubicTo(w * 0.3, h * (0.32 + off), w * 0.62, h * (0.74 + off), w, h * (0.42 + off))
+            sw.lineTo(w, h * (0.47 + off))
+            sw.cubicTo(w * 0.62, h * (0.8 + off), w * 0.3, h * (0.39 + off), 0, h * (0.58 + off))
+            sw.closeSubpath()
+            g = QLinearGradient(0, 0, w, 0)
+            g.setColorAt(0, QColor(255, 255, 255, 0))
+            g.setColorAt(0.5, QColor(255, 255, 255, a))
+            g.setColorAt(1, QColor(255, 255, 255, 0))
+            p.fillPath(sw, g)
+
+        # hills
+        (h1a, h1b), (h2a, h2b) = th["hills"]
+        layers = ((0.82, 0.05, h1a, h1b, 0.4), (0.9, 0.04, h2a, h2b, 2.1)) if SETTINGS["hills"] else ()
+        for yb, amp, c1, c2, ph in layers:
+            top = QPainterPath()
+            for i in range(61):
+                x = w * i / 60
+                y = h * yb - math.sin(i / 60 * math.pi * 2 + ph) * h * amp - math.sin(i / 60 * math.pi * 5 + ph) * h * amp * 0.3
+                top.moveTo(x, y) if i == 0 else top.lineTo(x, y)
+            fill = QPainterPath(top)
+            fill.lineTo(w, h)
+            fill.lineTo(0, h)
+            fill.closeSubpath()
+            g = QLinearGradient(0, h * (yb - amp), 0, h)
+            g.setColorAt(0, QColor(c1))
+            g.setColorAt(1, QColor(c2))
+            p.fillPath(fill, g)
+            p.setPen(QPen(QColor(255, 255, 255, 130), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(top)
+
+        # bubbles
+        for b in self.bubbles:
+            x = b["x"] * w + math.sin(self.t * 0.03 + b["ph"]) * 12
+            y, r = b["y"] * h, b["r"]
+            g = QRadialGradient(QPointF(x - r * 0.35, y - r * 0.4), r * 1.25)
+            g.setColorAt(0, QColor(255, 255, 255, 210))
+            g.setColorAt(0.25, QColor(255, 255, 255, 50))
+            g.setColorAt(0.8, QColor(190, 235, 255, 35))
+            g.setColorAt(1, QColor(255, 255, 255, 150))
+            p.setPen(QPen(QColor(255, 255, 255, 140), 1))
+            p.setBrush(g)
+            p.drawEllipse(QPointF(x, y), r, r)
+        p.end()
+
+
+def _alpha(c, a):
+    c = QColor(c)
+    c.setAlpha(a)
+    return c
+
+
+def _paint_other_bg(self, p, w, h, th):
+    """Backgrounds for the non-Aero themes: neon city / synthwave and flat."""
+    sky = QLinearGradient(0, 0, 0, h)
+    for i, c in enumerate(th["sky"]):
+        sky.setColorAt(i / 2, QColor(c))
+    p.fillRect(self.rect(), sky)
+    p.setPen(Qt.PenStyle.NoPen)
+    if th.get("stars"):
+        for sx, sy, sr, ph in self.stars:
+            a = 0.45 + 0.4 * math.sin(self.t * 0.06 + ph)
+            p.setBrush(QColor(255, 255, 255, int(255 * max(0.1, a))))
+            p.drawEllipse(QPointF(sx * w, sy * h * 0.9), sr, sr)
+
+    if th["kind"] == "flat":
+        col = QColor(accent()[1])
+        n = (SETTINGS["bubble_count"] // 5 + 2) if SETTINGS["bubbles"] else 0
+        for i in range(n):
+            cx = w * (0.1 + 0.8 * ((i * 0.37) % 1)) + math.sin(self.t * 0.01 + i) * 40
+            cy = h * (0.15 + 0.7 * ((i * 0.61) % 1)) + math.cos(self.t * 0.012 + i * 2) * 30
+            r = w * (0.16 + 0.06 * (i % 3))
+            g = QRadialGradient(QPointF(cx, cy), r)
+            g.setColorAt(0, _alpha(col, th.get("blob_alpha", 40)))
+            g.setColorAt(1, _alpha(col, 0))
+            p.setBrush(g)
+            p.drawEllipse(QPointF(cx, cy), r, r)
+        return
+
+    horizon = h * 0.62
+    grid = QColor(th["grid"])
+    if th.get("synth_sun"):
+        c1, c2 = th["synth_sun"]
+        cx, cy, r = w * 0.5, horizon - h * 0.03, h * 0.22
+        glow = QRadialGradient(QPointF(cx, cy), r * 1.9)
+        glow.setColorAt(0, _alpha(c2, 110))
+        glow.setColorAt(1, _alpha(c2, 0))
+        p.setBrush(glow)
+        p.drawEllipse(QPointF(cx, cy), r * 1.9, r * 1.9)
+        sun = QPainterPath()
+        sun.addEllipse(QPointF(cx, cy), r, r)
+        cut = QPainterPath()
+        cut.addRect(QRectF(0, 0, w, horizon))
+        sun = sun.intersected(cut)
+        for k in range(6):
+            stripe = QPainterPath()
+            stripe.addRect(QRectF(cx - r, cy + r * 0.08 + k * r * 0.16, 2 * r, 2.5 + k * 1.8))
+            sun = sun.subtracted(stripe)
+        sg = QLinearGradient(0, cy - r, 0, cy + r)
+        sg.setColorAt(0, QColor(c1))
+        sg.setColorAt(1, QColor(c2))
+        p.fillPath(sun, sg)
+
+    if th.get("city") and SETTINGS["hills"]:
+        for layer, (col, scale) in enumerate(((th["city"][0], 0.65), (th["city"][1], 1.0))):
+            rnd = random.Random(77 + layer)
+            x = -20.0
+            while x < w:
+                bw = 28 + rnd.random() * 60 * scale
+                bh = h * (0.07 + rnd.random() * 0.22) * scale
+                p.setBrush(QColor(col))
+                p.drawRect(QRectF(x, horizon - bh, bw, bh))
+                if layer == 1:
+                    wc = _alpha(grid if rnd.random() < 0.5 else QColor(accent()[1]), 150)
+                    for wy in range(int(horizon - bh + 6), int(horizon - 5), 9):
+                        for wx in range(int(x + 5), int(x + bw - 6), 8):
+                            if rnd.random() < 0.16:
+                                p.fillRect(QRectF(wx, wy, 3, 4), wc)
+                x += bw + 3 + rnd.random() * 10
+
+    if SETTINGS["hills"]:
+        fl = QLinearGradient(0, horizon, 0, h)
+        fl.setColorAt(0, QColor(th["floor"][0]))
+        fl.setColorAt(1, QColor(th["floor"][1]))
+        p.fillRect(QRectF(0, horizon, w, h - horizon), fl)
+        hg = QLinearGradient(0, horizon - 8, 0, horizon + 8)
+        hg.setColorAt(0, _alpha(grid, 0))
+        hg.setColorAt(0.5, _alpha(grid, 230))
+        hg.setColorAt(1, _alpha(grid, 0))
+        p.fillRect(QRectF(0, horizon - 8, w, 16), hg)
+        vx = w / 2
+        p.setPen(QPen(_alpha(grid, 140), 1.3))
+        for i in range(-16, 17):
+            p.drawLine(QPointF(vx + i * w * 0.035, horizon), QPointF(vx + i * w * 0.3, h))
+        off = (self.t * 0.015) % 1
+        for k in range(14):
+            d = (k + off) / 14
+            y = horizon + (h - horizon) * d * d
+            p.setPen(QPen(_alpha(grid, int(40 + 190 * d)), 1.3))
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+        p.setPen(Qt.PenStyle.NoPen)
+
+    if SETTINGS["bubbles"]:
+        for b in self.bubbles:
+            x = b["x"] * w + math.sin(self.t * 0.03 + b["ph"]) * 8
+            y, r = b["y"] * h, 1.2 + b["r"] / 12
+            g = QRadialGradient(QPointF(x, y), r * 4)
+            g.setColorAt(0, _alpha(grid, 210))
+            g.setColorAt(1, _alpha(grid, 0))
+            p.setBrush(g)
+            p.drawEllipse(QPointF(x, y), r * 4, r * 4)
+
+    if SETTINGS["rays"]:   # "rays" = scanlines on these themes
+        p.setBrush(QColor(0, 0, 0, 45))
+        for y in range(0, h, 3):
+            p.drawRect(QRectF(0, y, w, 1))
+
+
+AeroBackground._paint_other = _paint_other_bg
+
+
+class BatteryOrb(QWidget):
+    """Glass sphere filled with sloshing liquid at the battery level."""
+
+    def __init__(self):
+        super().__init__()
+        self.pct, self.charging = None, False
+        self.setMinimumSize(190, 190)
+
+    def set_level(self, pct, charging):
+        self.pct, self.charging = pct, charging
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = min(self.width(), self.height()) - 10
+        c = QPointF(self.width() / 2, self.height() / 2)
+        r = s / 2
+        t = time.monotonic()
+
+        # drop shadow
+        sh = QRadialGradient(QPointF(c.x(), c.y() + r * 0.95), r)
+        sh.setColorAt(0, QColor(0, 40, 80, 70))
+        sh.setColorAt(1, QColor(0, 40, 80, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sh)
+        p.drawEllipse(QRectF(c.x() - r * 0.8, c.y() + r * 0.8, r * 1.6, r * 0.35))
+
+        # glass body
+        body = QRadialGradient(QPointF(c.x(), c.y() - r * 0.2), r * 1.2)
+        body.setColorAt(0, QColor(255, 255, 255, 120))
+        body.setColorAt(1, QColor(170, 220, 245, 160))
+        p.setBrush(body)
+        p.drawEllipse(c, r, r)
+
+        # liquid
+        top, bot = level_colors(self.pct)
+        lvl = (self.pct or 0) / 100
+        clip = QPainterPath()
+        clip.addEllipse(c, r - 4, r - 4)
+        p.save()
+        p.setClipPath(clip)
+        surface = c.y() + r - lvl * 2 * r
+        wave = QPainterPath()
+        wave.moveTo(c.x() - r, c.y() + r)
+        for i in range(41):
+            x = c.x() - r + 2 * r * i / 40
+            y = surface + math.sin(i / 40 * math.pi * 3 + t * 2.2) * 4
+            wave.lineTo(x, y)
+        wave.lineTo(c.x() + r, c.y() + r)
+        wave.closeSubpath()
+        lg = QLinearGradient(0, surface, 0, c.y() + r)
+        lg.setColorAt(0, top)
+        lg.setColorAt(1, bot)
+        p.fillPath(wave, lg)
+        # little rising bubbles in the liquid
+        p.setPen(QPen(QColor(255, 255, 255, 170), 1))
+        p.setBrush(QColor(255, 255, 255, 60))
+        for i in range(7):
+            ph = (t * (0.18 + i * 0.03) + i * 0.37) % 1
+            by = c.y() + r - ph * (c.y() + r - surface)
+            bx = c.x() + math.sin(i * 2.1 + t) * r * 0.5
+            if by > surface + 6:
+                p.drawEllipse(QPointF(bx, by), 2 + i % 3, 2 + i % 3)
+        p.restore()
+
+        # rim + gloss
+        p.setPen(QPen(QColor(255, 255, 255, 230), 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c, r - 1.5, r - 1.5)
+        hl = QLinearGradient(0, c.y() - r, 0, c.y() - r * 0.1)
+        hl.setColorAt(0, QColor(255, 255, 255, 220))
+        hl.setColorAt(1, QColor(255, 255, 255, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(hl)
+        p.drawEllipse(QRectF(c.x() - r * 0.68, c.y() - r * 0.93, r * 1.36, r * 0.85))
+
+        f = QFont()
+        f.setFamilies(["Segoe UI", "Noto Sans", "Sans"])
+        f.setPixelSize(int(r * 0.52))
+        f.setWeight(QFont.Weight.Black)
+        label = "--" if self.pct is None else f"{self.pct}%"
+        outlined_text(p, QRectF(c.x() - r, c.y() - r * 0.45, 2 * r, r * 0.8), label, f, width=5)
+        if self.charging:
+            f.setPixelSize(int(r * 0.24))
+            outlined_text(p, QRectF(c.x() - r, c.y() + r * 0.3, 2 * r, r * 0.35), "⚡ charging", f,
+                          fill="#fff7a0", width=3.5)
+        p.end()
+
+
+class AeroSwitch(QAbstractButton):
+    def __init__(self):
+        super().__init__()
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(76, 34)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        on, en = self.isChecked(), self.isEnabled()
+        g = QLinearGradient(0, 0, 0, r.height())
+        if on and en:
+            a = accent()
+            g.setColorAt(0, QColor(a[0])); g.setColorAt(0.5, QColor(a[1]))
+            g.setColorAt(0.51, QColor(a[2])); g.setColorAt(1, QColor(a[3]))
+            border = QColor(a[4])
+        else:
+            so = ui()["sw_off"]
+            g.setColorAt(0, QColor(so[0])); g.setColorAt(0.5, QColor(so[1]))
+            g.setColorAt(0.51, QColor(so[2])); g.setColorAt(1, QColor(so[3]))
+            border = QColor(so[4])
+        p.setPen(QPen(border, 1))
+        p.setBrush(g)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        f = QFont(); f.setPixelSize(11); f.setWeight(QFont.Weight.Bold)
+        p.setFont(f)
+        p.setPen(QColor("#ffffff") if on and en else QColor(ui()["sw_off"][5]))
+        tr = QRectF(r.x() + 8, r.y(), r.width() - 16, r.height())
+        p.drawText(tr, (Qt.AlignmentFlag.AlignLeft if on else Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter,
+                   "ON" if on else "OFF")
+        kr = r.height() / 2 - 3
+        kx = r.right() - kr - 3 if on else r.left() + kr + 3
+        glossy_orb(p, QPointF(kx, r.center().y()), kr, QColor("#ffffff"), QColor("#a9d8f2") if en else QColor("#d5dde2"))
+        p.end()
+
+
+class EqView(QWidget):
+    """Glossy 10-band EQ curve. Drag a dot up/down (or scroll over it) to edit."""
+    edited = pyqtSignal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.bands = None
+        self.builtin = None
+        self.editable = False
+        self.drag = None
+        self.hover = None
+        self.setMinimumHeight(170)
+        self.setMouseTracking(True)
+
+    def set_eq(self, bands, builtin_name=None):
+        if self.drag is not None:
+            return
+        self.bands, self.builtin = list(bands) if bands else None, builtin_name
+        self.update()
+
+    def set_editable(self, on):
+        self.editable = on
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _area(self):
+        return QRectF(8, 8, self.width() - 16, self.height() - 34)
+
+    def _y_of(self, db):
+        a = self._area()
+        return a.center().y() - db / 12 * (a.height() / 2 - 14)
+
+    def _x_of(self, i):
+        a = self._area()
+        return a.left() + 22 + i * (a.width() - 44) / 9
+
+    def _db_at(self, y):
+        a = self._area()
+        return max(EQ_MIN, min(EQ_MAX, round((a.center().y() - y) / (a.height() / 2 - 14) * 12)))
+
+    def _band_at(self, x):
+        i = min(range(10), key=lambda k: abs(self._x_of(k) - x))
+        return i if abs(self._x_of(i) - x) < (self._area().width() - 44) / 18 + 4 else None
+
+    def _can_edit(self):
+        return self.editable and self.bands is not None and not self.builtin
+
+    def mousePressEvent(self, e):
+        if self._can_edit() and e.button() == Qt.MouseButton.LeftButton:
+            self.drag = self._band_at(e.position().x())
+            self.mouseMoveEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self.drag is not None:
+            v = self._db_at(e.position().y())
+            if v != self.bands[self.drag]:
+                self.bands[self.drag] = v
+                self.update()
+        elif self._can_edit():
+            h = self._band_at(e.position().x())
+            if h != self.hover:
+                self.hover = h
+                self.setCursor(Qt.CursorShape.SizeVerCursor if h is not None else Qt.CursorShape.ArrowCursor)
+                self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.drag is not None:
+            self.drag = None
+            self.update()
+            self.edited.emit(list(self.bands))
+
+    def leaveEvent(self, e):
+        self.hover = None
+        self.update()
+
+    def wheelEvent(self, e):
+        if not self._can_edit():
+            return
+        i = self._band_at(e.position().x())
+        if i is None:
+            return
+        step = 1 if e.angleDelta().y() > 0 else -1
+        v = max(EQ_MIN, min(EQ_MAX, self.bands[i] + step))
+        if v != self.bands[i]:
+            self.bands[i] = v
+            self.update()
+            self.edited.emit(list(self.bands))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        area = self._area()
+        p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+        bg = QLinearGradient(0, area.top(), 0, area.bottom())
+        u = ui()
+        bg.setColorAt(0, QColor(*u["eq_bg"][0])); bg.setColorAt(1, QColor(*u["eq_bg"][1]))
+        p.setBrush(bg)
+        p.drawRoundedRect(area, 12, 12)
+
+        y_of, x_of = self._y_of, self._x_of
+        if self._can_edit() and (self.hover is not None or self.drag is not None):
+            i = self.drag if self.drag is not None else self.hover
+            col = QLinearGradient(0, area.top(), 0, area.bottom())
+            col.setColorAt(0, QColor(255, 255, 255, 0)); col.setColorAt(0.5, QColor(255, 255, 255, 120))
+            col.setColorAt(1, QColor(255, 255, 255, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x_of(i) - 16, area.top() + 4, 32, area.height() - 8), 10, 10)
+        p.setPen(QPen(QColor(*u["eq_grid"], 50), 1, Qt.PenStyle.DashLine))
+        for db in (-12, -6, 6, 12):
+            p.drawLine(QPointF(area.left() + 6, y_of(db)), QPointF(area.right() - 6, y_of(db)))
+        p.setPen(QPen(QColor(*u["eq_grid"], 110), 1.2))
+        p.drawLine(QPointF(area.left() + 6, y_of(0)), QPointF(area.right() - 6, y_of(0)))
+
+        f = QFont(); f.setPixelSize(11); f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.setPen(QColor(u["eq_ink"]))
+        for i, b in enumerate(EQ_BANDS):
+            p.drawText(QRectF(x_of(i) - 20, h - 22, 40, 18), Qt.AlignmentFlag.AlignCenter, b)
+
+        if self.builtin:
+            f2 = QFont(); f2.setPixelSize(15); f2.setWeight(QFont.Weight.Bold)
+            p.setFont(f2)
+            p.setPen(QColor(u["eq_ink"]))
+            p.drawText(area, Qt.AlignmentFlag.AlignCenter, f"{self.builtin} is built into the headset\n(its curve can't be read)")
+            p.end()
+            return
+        if not self.bands:
+            p.end()
+            return
+
+        pts = [QPointF(x_of(i), y_of(v)) for i, v in enumerate(self.bands)]
+        curve = QPainterPath(pts[0])
+        for i in range(len(pts) - 1):
+            p0 = pts[i - 1] if i > 0 else pts[i]
+            p1, p2 = pts[i], pts[i + 1]
+            p3 = pts[i + 2] if i + 2 < len(pts) else p2
+            c1 = p1 + (p2 - p0) / 6
+            c2 = p2 - (p3 - p1) / 6
+            curve.cubicTo(c1, c2, p2)
+        fill = QPainterPath(curve)
+        fill.lineTo(pts[-1].x(), y_of(0))
+        fill.lineTo(pts[0].x(), y_of(0))
+        fill.closeSubpath()
+        fg = QLinearGradient(0, area.top(), 0, area.bottom())
+        fg.setColorAt(0, QColor(*u["curve_fill"], 150)); fg.setColorAt(1, QColor(*u["curve_fill"], 30))
+        p.fillPath(fill, fg)
+        p.setPen(QPen(QColor(u["curve"]), 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(curve)
+        f.setPixelSize(10)
+        p.setFont(f)
+        for i, (pt, v) in enumerate(zip(pts, self.bands)):
+            big = self.editable and i in (self.hover, self.drag)
+            glossy_orb(p, pt, 9 if big else 7 if self.editable else 6, QColor("#ffffff"), QColor(u["curve"]))
+            p.setPen(QColor(u["eq_ink"]))
+            ty = pt.y() - 26 if v < 9 else pt.y() + 12
+            p.drawText(QRectF(pt.x() - 18, ty, 36, 14), Qt.AlignmentFlag.AlignCenter, f"{v:+d}")
+        p.end()
+
+
+# ============================================================================
+# Window
+# ============================================================================
+
+STYLE = """
+* { font-family: "Segoe UI", "Frutiger", "Myriad Pro", "Noto Sans", sans-serif; color: #0b3d63; }
+QFrame#glass {
+  border: 1px solid rgba(255,255,255,220);
+  border-radius: 20px;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+     stop:0 rgba(255,255,255,200), stop:0.47 rgba(255,255,255,125),
+     stop:0.5 rgba(255,255,255,85), stop:1 rgba(230,248,255,140));
+}
+QLabel { background: transparent; }
+QLabel#h2 { font-size: 17px; font-weight: 700; }
+QLabel#dim { color: #2c5a7a; font-size: 12px; }
+QLabel#value { font-size: 15px; font-weight: 700; }
+QLabel#chip { color: white; font-weight: 700; font-size: 12px; padding: 3px 12px; border-radius: 11px;
+  border: 1px solid rgba(255,255,255,200);
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #9be6ff, stop:0.5 #33aee8, stop:0.51 #1d96d6, stop:1 #5cc8f5); }
+QLabel#chip[state="muted"] {
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffc2b0, stop:0.5 #f0643c, stop:0.51 #d9481f, stop:1 #ff8a63); }
+QLabel#chip[state="grey"] {
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #eef3f6, stop:0.5 #b6c4cd, stop:0.51 #a2b2bc, stop:1 #ccd8df); }
+QPushButton {
+  color: white; font-weight: 700; font-size: 13px; padding: 8px 22px; border-radius: 17px;
+  border: 1px solid #1a6fa3;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #d4f3ff, stop:0.45 #62c8f6, stop:0.5 #2a9fe0, stop:1 #77d6ff); }
+QPushButton:hover {
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #e6f9ff, stop:0.45 #84d6fa, stop:0.5 #3fb0ec, stop:1 #95e1ff); }
+QPushButton:pressed {
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #5cbbe8, stop:0.5 #1f86c4, stop:1 #4fb7ea); }
+QPushButton#pill {
+  color: #0b3d63; font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 12px;
+  border: 1px solid rgba(20,90,140,90);
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffffff, stop:0.5 #e4f4fc, stop:0.51 #d2ecf9, stop:1 #eef9ff); }
+QPushButton#pill:hover {
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffffff, stop:0.5 #f0faff, stop:0.51 #dff2fc, stop:1 #ffffff); }
+QPushButton#pill:checked { color: white; border: 1px solid #2b7f1f;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #c8f7a0, stop:0.5 #5cc93a, stop:0.51 #3aa92a, stop:1 #8ae25e); }
+QPushButton#pill:disabled { color: #8fa5b3; border-color: rgba(120,140,155,80); }
+QPushButton#pill::menu-indicator { image: none; width: 0; }
+QSlider::groove:horizontal { height: 10px; border-radius: 5px; border: 1px solid rgba(20,90,140,110);
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,220), stop:1 rgba(175,210,230,220)); }
+QSlider::sub-page:horizontal { border-radius: 5px; border: 1px solid #2f8a22;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #c5f59a, stop:0.5 #5cc93a, stop:0.51 #3fae2a, stop:1 #8de160); }
+QSlider::sub-page:horizontal:disabled { border-color: #9aaab4;
+  background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #eef3f6, stop:1 #b9c7d0); }
+QSlider::handle:horizontal { width: 24px; height: 24px; margin: -8px 0; border-radius: 12px; border: 1px solid #1a6fa3;
+  background: qradialgradient(cx:0.4, cy:0.35, radius:0.75, fx:0.35, fy:0.25, stop:0 #ffffff, stop:0.45 #bfe9ff, stop:1 #2a9fe0); }
+QSlider::handle:horizontal:disabled { border-color: #9aaab4;
+  background: qradialgradient(cx:0.4, cy:0.35, radius:0.75, fx:0.35, fy:0.25, stop:0 #ffffff, stop:1 #c3ced5); }
+"""
+
+
+def glass():
+    f = QFrame()
+    f.setObjectName("glass")
+    return f
+
+
+def lbl(text="", name=None):
+    l = QLabel(text)
+    if name:
+        l.setObjectName(name)
+    return l
+
+
+def set_chip(chip, text, state=""):
+    chip.setText(text)
+    chip.setProperty("state", state)
+    chip.style().unpolish(chip)
+    chip.style().polish(chip)
+
+
+class AppearanceDialog(QDialog):
+    """Change the look; every change applies live and is saved."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Appearance")
+        self.setMinimumWidth(420)
+        form = QFormLayout(self)
+        form.setContentsMargins(22, 20, 22, 18)
+        form.setVerticalSpacing(12)
+        form.setHorizontalSpacing(18)
+        title = lbl("Make it yours", "h2")
+        form.addRow(title)
+
+        self.theme = QComboBox()
+        self.theme.addItems(AERO_THEMES)
+        self.theme.insertSeparator(len(AERO_THEMES))
+        self.theme.addItems([t for t in THEMES if t not in AERO_THEMES])
+        self.accent = QComboBox()
+        self.accent.addItems(ACCENTS)
+        self.glass = QSlider(Qt.Orientation.Horizontal)
+        self.glass.setRange(40, 160)
+        self.animate = QCheckBox("Animate the background")
+        self.bubbles = QCheckBox("Bubbles / particles")
+        self.count = QSlider(Qt.Orientation.Horizontal)
+        self.count.setRange(5, 60)
+        self.rays = QCheckBox("Sun rays / scanlines")
+        self.hills = QCheckBox("Hills / city and grid floor")
+        form.addRow("Theme", self.theme)
+        form.addRow("Accent colour", self.accent)
+        form.addRow("Glass panels", self._labelled(self.glass, "clearer", "frostier"))
+        form.addRow("", self.animate)
+        form.addRow("", self.bubbles)
+        form.addRow("How many bubbles", self._labelled(self.count, "few", "lots"))
+        form.addRow("", self.rays)
+        form.addRow("", self.hills)
+
+        btns = QHBoxLayout()
+        reset = QPushButton("Reset to default")
+        reset.clicked.connect(self._reset)
+        close = QPushButton("Done")
+        close.clicked.connect(self.close)
+        btns.addWidget(reset)
+        btns.addStretch(1)
+        btns.addWidget(close)
+        form.addRow(btns)
+
+        for w in (self.theme, self.accent):
+            w.currentTextChanged.connect(self._changed)
+        for w in (self.glass, self.count):
+            w.valueChanged.connect(self._changed)
+        for w in (self.animate, self.bubbles, self.rays, self.hills):
+            w.toggled.connect(self._changed)
+
+    @staticmethod
+    def _labelled(slider, lo, hi):
+        box = QWidget()
+        l = QHBoxLayout(box)
+        l.setContentsMargins(0, 0, 0, 0)
+        l.addWidget(lbl(lo, "dim"))
+        l.addWidget(slider, 1)
+        l.addWidget(lbl(hi, "dim"))
+        return box
+
+    def load(self):
+        ws = (self.theme, self.accent, self.glass, self.count, self.animate, self.bubbles, self.rays, self.hills)
+        for w in ws:
+            w.blockSignals(True)
+        self.theme.setCurrentText(SETTINGS["theme"])
+        self.accent.setCurrentText(SETTINGS["accent"])
+        self.glass.setValue(SETTINGS["glass"])
+        self.count.setValue(SETTINGS["bubble_count"])
+        self.animate.setChecked(SETTINGS["animate"])
+        self.bubbles.setChecked(SETTINGS["bubbles"])
+        self.rays.setChecked(SETTINGS["rays"])
+        self.hills.setChecked(SETTINGS["hills"])
+        self.count.setEnabled(SETTINGS["bubbles"])
+        for w in ws:
+            w.blockSignals(False)
+
+    def _changed(self, *_):
+        if self.theme.currentText() in THEMES and self.theme.currentText() != SETTINGS["theme"]:
+            # new theme: switch to its matching accent (you can still change it after)
+            self.accent.blockSignals(True)
+            self.accent.setCurrentText(THEMES[self.theme.currentText()]["accent"])
+            self.accent.blockSignals(False)
+        SETTINGS.update(theme=self.theme.currentText(), accent=self.accent.currentText(),
+                        glass=self.glass.value(), bubble_count=self.count.value(),
+                        animate=self.animate.isChecked(), bubbles=self.bubbles.isChecked(),
+                        rays=self.rays.isChecked(), hills=self.hills.isChecked())
+        self.count.setEnabled(SETTINGS["bubbles"])
+        save_settings()
+        self.win.apply_appearance()
+
+    def _reset(self):
+        SETTINGS.clear()
+        SETTINGS.update(DEFAULTS)
+        save_settings()
+        self.load()
+        self.win.apply_appearance()
+
+
+class ProfileDialog(QDialog):
+    """Build or edit a profile by hand. Nothing is sent to the headset here;
+    the profile is only applied when you choose Apply."""
+    PRESETS = [(0x07, "Game"), (0x08, "Music"), (0x09, "Movie"), (0xFF, "Custom"),
+               (0xFA, "Esports 1"), (0xFE, "Esports 2"), (0xFB, "Esports 3"),
+               (0xFD, "Esports 4"), (0xFC, "Esports 5")]
+    IDLE = [(0, "Never"), (15, "15 minutes"), (30, "30 minutes"), (45, "45 minutes"), (60, "1 hour")]
+
+    def __init__(self, win, title, name="", p=None):
+        super().__init__(win)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(560)
+        p = dict(p or {})
+        form = QFormLayout(self)
+        form.setContentsMargins(22, 20, 22, 18)
+        form.setVerticalSpacing(12)
+        form.setHorizontalSpacing(18)
+        form.addRow(lbl(title, "h2"))
+
+        self.name = QLineEdit(name)
+        self.name.setPlaceholderText("e.g. Gaming, Music, Late night")
+        form.addRow("Name", self.name)
+
+        self.preset = QComboBox()
+        for code, n in self.PRESETS:
+            self.preset.addItem(n, code)
+        form.addRow("EQ preset", self.preset)
+
+        self.eq = EqView()
+        self.eq.setMinimumHeight(180)
+        bands = p.get("eq") if len(p.get("eq") or []) == 10 else [0] * 10
+        self.eq.set_eq(list(bands))
+        eqbox = QWidget()
+        ev = QVBoxLayout(eqbox)
+        ev.setContentsMargins(0, 0, 0, 0)
+        ev.addWidget(self.eq)
+        eb = QHBoxLayout()
+        self.eq_note = lbl("Drag the dots to shape the Custom curve", "dim")
+        eb.addWidget(self.eq_note, 1)
+        flat = QPushButton("Flat")
+        flat.clicked.connect(lambda: self.eq.set_eq([0] * 10))
+        orig = QPushButton("Use my original")
+        orig.clicked.connect(self._use_original)
+        orig.setEnabled(os.path.exists(EQ_BACKUP))
+        for b in (flat, orig):
+            b.setObjectName("small")
+            eb.addWidget(b)
+        ev.addLayout(eb)
+        self.eq_box = eqbox
+        form.addRow("Custom curve", eqbox)
+
+        st = QHBoxLayout()
+        self.st_on = AeroSwitch()
+        self.st_level = QSlider(Qt.Orientation.Horizontal)
+        self.st_level.setRange(1, ST_MAX)
+        self.st_val = lbl("", "value")
+        self.st_val.setMinimumWidth(26)
+        self.st_level.valueChanged.connect(lambda v: self.st_val.setText(str(v)))
+        self.st_on.toggled.connect(self.st_level.setEnabled)
+        st.addWidget(self.st_on)
+        st.addWidget(self.st_level, 1)
+        st.addWidget(self.st_val)
+        form.addRow("Hear yourself", st)
+
+        self.idle = QComboBox()
+        for m, n in self.IDLE:
+            self.idle.addItem(n, m)
+        form.addRow("Auto power-off", self.idle)
+
+        self.dnd = AeroSwitch()
+        form.addRow("Bluetooth DND", self.dnd)
+
+        btns = QHBoxLayout()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Save profile")
+        save.clicked.connect(self._save)
+        btns.addStretch(1)
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        form.addRow(btns)
+
+        # fill in
+        idx = self.preset.findData(int(p.get("preset", 0xFF)))
+        self.preset.setCurrentIndex(idx if idx >= 0 else 3)
+        self.st_on.setChecked(bool(p.get("st_on", False)))
+        self.st_level.setValue(int(p.get("st_level") or 8))
+        self.st_val.setText(str(self.st_level.value()))
+        self.st_level.setEnabled(self.st_on.isChecked())
+        i = self.idle.findData(int(p.get("idle", 0)))
+        self.idle.setCurrentIndex(i if i >= 0 else 0)
+        self.dnd.setChecked(bool(p.get("dnd", False)))
+        self.preset.currentIndexChanged.connect(self._preset_changed)
+        self._preset_changed()
+        self.result_name, self.result = None, None
+
+    def _use_original(self):
+        orig = _load_json(EQ_BACKUP, {})
+        if len(orig.get("bands_db", [])) == 10:
+            self.eq.set_eq(list(orig["bands_db"]))
+
+    def _preset_changed(self, *_):
+        custom = self.preset.currentData() == 0xFF
+        self.eq.set_editable(custom)
+        self.eq_box.setEnabled(custom)
+        self.eq_note.setText("Drag the dots to shape the Custom curve" if custom else
+                             "The curve is only used with the Custom preset")
+
+    def _save(self):
+        name = self.name.text().strip()
+        if not name:
+            QMessageBox.information(self, "Name needed", "Give the profile a name first.")
+            self.name.setFocus()
+            return
+        self.result_name = name
+        self.result = dict(preset=self.preset.currentData(), eq=list(self.eq.bands or [0] * 10),
+                           st_on=self.st_on.isChecked(), st_level=self.st_level.value(),
+                           idle=self.idle.currentData(), dnd=self.dnd.isChecked())
+        self.accept()
+
+
+class Window(QWidget):
+    def __init__(self, worker):
+        super().__init__()
+        self.worker = worker
+        self.setWindowTitle("SharkControl")
+        self.setWindowIcon(QIcon.fromTheme("audio-headset"))
+        self.resize(960, 760)
+        self.setStyleSheet(STYLE + dynamic_style())
+        self.profiles = load_profiles()
+        self.on_profiles_changed = lambda: None
+        self.connected = False
+        self.last_state = None
+
+        self.bg = AeroBackground()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.bg)
+        root = QVBoxLayout(self.bg)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(14)
+
+        # header
+        head = QHBoxLayout()
+        title = QLabel("BlackShark V2 Pro")
+        title.setObjectName("title")
+        self.title_glow = QGraphicsDropShadowEffect(blurRadius=18, xOffset=0, yOffset=2)
+        self.title_glow.setColor(QColor(*ui()["glow"]))
+        title.setGraphicsEffect(self.title_glow)
+        self.link_chip = lbl("Connecting…", "chip")
+        set_chip(self.link_chip, "Connecting…", "grey")
+        refresh = QPushButton("⟳  Refresh")
+        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh.clicked.connect(self.refresh_full)
+        head.addWidget(title)
+        head.addSpacing(12)
+        head.addWidget(self.link_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        looks = QPushButton("🎨  Appearance")
+        looks.setCursor(Qt.CursorShape.PointingHandCursor)
+        looks.clicked.connect(self.open_appearance)
+        head.addWidget(looks)
+        head.addWidget(refresh)
+        root.addLayout(head)
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        root.addLayout(body, 1)
+
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        body.addLayout(left)
+
+        # battery panel
+        bp = glass()
+        bp.setFixedWidth(270)
+        bl = QVBoxLayout(bp)
+        bl.setContentsMargins(18, 14, 18, 14)
+        bl.setSpacing(2)
+        bl.addWidget(lbl("Battery", "h2"))
+        self.orb = BatteryOrb()
+        self.orb.setMinimumSize(170, 170)
+        bl.addWidget(self.orb, 1)
+        self.batt_text = lbl("", "value")
+        self.batt_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bl.addWidget(self.batt_text)
+        self.fw_text = lbl("Firmware –", "dim")
+        self.fw_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bl.addWidget(self.fw_text)
+        left.addWidget(bp, 1)
+
+        # profiles panel
+        pf = glass()
+        pf.setFixedWidth(270)
+        pfl = QVBoxLayout(pf)
+        pfl.setContentsMargins(16, 14, 16, 14)
+        pfl.setSpacing(8)
+        pfl.addWidget(lbl("Profiles", "h2"))
+        self.prof_list = QListWidget()
+        self.prof_list.setMinimumHeight(110)
+        self.prof_list.itemDoubleClicked.connect(lambda _i: self._apply_selected())
+        pfl.addWidget(self.prof_list, 1)
+        self.prof_add = QPushButton("＋  Add profile")
+        self.prof_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prof_add.setObjectName("wide")
+        self.prof_add.clicked.connect(self._add_profile)
+        pfl.addWidget(self.prof_add)
+        pr = QHBoxLayout()
+        pr.setSpacing(5)
+        self.prof_apply = self._pill("Apply", None)
+        self.prof_apply.clicked.connect(self._apply_selected)
+        self.prof_edit = self._pill("Edit", None)
+        self.prof_edit.clicked.connect(self._edit_profile)
+        self.prof_save = self._pill("Save current", None)
+        self.prof_save.setToolTip("Save what the headset is set to right now as a profile")
+        self.prof_save.clicked.connect(self._save_profile)
+        self.prof_del = self._pill("Delete", None)
+        self.prof_del.clicked.connect(self._delete_profile)
+        for b in (self.prof_apply, self.prof_edit, self.prof_save, self.prof_del):
+            b.setStyleSheet("padding: 4px 4px; font-size: 11px;")
+            pr.addWidget(b, 1 if b is self.prof_save else 0)
+        pfl.addLayout(pr)
+        hint = lbl("Double-click a profile to apply it", "dim")
+        hint.setWordWrap(True)
+        pfl.addWidget(hint)
+        left.addWidget(pf)
+        self._fill_profiles()
+
+        right = QVBoxLayout()
+        right.setSpacing(14)
+        body.addLayout(right, 1)
+
+        # microphone panel
+        mp = glass()
+        ml = QGridLayout(mp)
+        ml.setContentsMargins(20, 16, 20, 16)
+        ml.setHorizontalSpacing(14)
+        ml.setVerticalSpacing(10)
+        ml.addWidget(lbl("Microphone", "h2"), 0, 0)
+        self.mute_chip = lbl("–", "chip")
+        ml.addWidget(self.mute_chip, 0, 2, Qt.AlignmentFlag.AlignRight)
+        txt = QVBoxLayout()
+        txt.setSpacing(0)
+        txt.addWidget(lbl("Hear yourself", "value"))
+        txt.addWidget(lbl("Mic monitoring: your voice in the headset while you talk", "dim"))
+        ml.addLayout(txt, 1, 0, 1, 2)
+        self.st_switch = AeroSwitch()
+        self.st_switch.clicked.connect(self._st_toggled)
+        ml.addWidget(self.st_switch, 1, 2, Qt.AlignmentFlag.AlignRight)
+        ml.addWidget(lbl("Level", "dim"), 2, 0)
+        self.st_slider = QSlider(Qt.Orientation.Horizontal)
+        self.st_slider.setRange(1, ST_MAX)
+        self.st_slider.setPageStep(1)
+        self.st_slider.valueChanged.connect(self._st_level_changed)
+        ml.addWidget(self.st_slider, 2, 1)
+        self.st_val = lbl("–", "value")
+        self.st_val.setMinimumWidth(30)
+        ml.addWidget(self.st_val, 2, 2, Qt.AlignmentFlag.AlignRight)
+        ml.setColumnStretch(1, 1)
+        right.addWidget(mp)
+
+        # EQ panel
+        ep = glass()
+        el = QVBoxLayout(ep)
+        el.setContentsMargins(20, 16, 20, 12)
+        eh = QHBoxLayout()
+        eh.addWidget(lbl("Equalizer", "h2"))
+        eh.addStretch(1)
+        eh.setSpacing(6)
+        self.preset_btns = {}
+        for code, name in ((0x07, "Game"), (0x08, "Music"), (0x09, "Movie"), (0xFF, "Custom")):
+            b = self._pill(name, lambda _=False, c=code: self._choose_preset(c))
+            self.preset_btns[code] = b
+            eh.addWidget(b)
+        self.esports_btn = self._pill("Esports ▾", None)
+        em = QMenu(self.esports_btn)
+        for code in (0xFA, 0xFE, 0xFB, 0xFD, 0xFC):
+            a = em.addAction(PRESET_NAMES[code])
+            a.triggered.connect(lambda _=False, c=code: self._choose_preset(c))
+        self.esports_btn.setMenu(em)
+        self.cur_preset = None
+        em.aboutToHide.connect(lambda: self.cur_preset is not None and self._mark_preset(self.cur_preset))
+        eh.addWidget(self.esports_btn)
+        self.preset_chip = lbl()  # kept for compatibility; buttons show the preset now
+        el.addLayout(eh)
+        self.eq = EqView()
+        self.eq.edited.connect(self._eq_edited)
+        el.addWidget(self.eq, 1)
+        er = QHBoxLayout()
+        self.eq_hint = lbl("Drag the dots up or down (or scroll over them). Saved on the headset.", "dim")
+        self.eq_hint.setWordWrap(True)
+        er.addWidget(self.eq_hint, 1)
+        self.eq_flat = QPushButton("Flat")
+        self.eq_restore = QPushButton("Restore my original")
+        for b, fn in ((self.eq_flat, lambda: self._eq_set([0] * 10)), (self.eq_restore, self._eq_restore)):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setObjectName("small")
+            b.clicked.connect(fn)
+            er.addWidget(b)
+        el.addLayout(er)
+        right.addWidget(ep, 1)
+
+        # power panel
+        pp = glass()
+        pl = QGridLayout(pp)
+        pl.setContentsMargins(20, 14, 20, 14)
+        pl.setVerticalSpacing(6)
+        pl.setHorizontalSpacing(24)
+        pl.addWidget(lbl("Auto power-off (when idle)", "dim"), 0, 0)
+        pl.addWidget(lbl("Bluetooth do-not-disturb", "dim"), 0, 1)
+        ir = QHBoxLayout()
+        ir.setSpacing(6)
+        self.idle_btns = {}
+        for m, name in ((0, "Never"), (15, "15 min"), (30, "30 min"), (45, "45 min"), (60, "1 hour")):
+            b = self._pill(name, lambda _=False, v=m: self._choose_idle(v))
+            self.idle_btns[m] = b
+            ir.addWidget(b)
+        ir.addStretch(1)
+        pl.addLayout(ir, 1, 0)
+        self.idle_val = lbl()  # kept for compatibility; buttons show the value now
+        self.dnd_val = lbl()  # kept for compatibility; the switch shows the value now
+        self.dnd_switch = AeroSwitch()
+        self.dnd_switch.setToolTip("Blocks Bluetooth calls and notifications from interrupting")
+        self.dnd_switch.clicked.connect(self._dnd_toggled)
+        dr = QHBoxLayout()
+        dr.addWidget(self.dnd_switch)
+        dr.addStretch(1)
+        pl.addLayout(dr, 1, 1)
+        right.addWidget(pp)
+
+        self.footer = lbl("", "footer")
+        root.addWidget(self.footer, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.st_timer = QTimer(self)
+        self.st_timer.setSingleShot(True)
+        self.st_timer.setInterval(350)
+        self.st_timer.timeout.connect(self._send_level)
+        self.eq_timer = QTimer(self)
+        self.eq_timer.setSingleShot(True)
+        self.eq_timer.setInterval(400)
+        self.eq_timer.timeout.connect(self._send_eq)
+        self.eq_pending = None
+        self.is_custom = False
+        self.connected = False
+        self._set_controls(False)
+
+    # -- controls -------------------------------------------------------------
+    def _set_controls(self, ok):
+        self.connected = ok
+        self.st_switch.setEnabled(ok)
+        self.st_slider.setEnabled(ok and self.st_switch.isChecked())
+        self._eq_controls()
+
+    # -- profiles ---------------------------------------------------------------
+    def _fill_profiles(self):
+        cur = self.prof_list.currentItem().text() if self.prof_list.currentItem() else None
+        self.prof_list.blockSignals(True)
+        self.prof_list.clear()
+        for name in sorted(self.profiles, key=str.lower):
+            it = QListWidgetItem(name)
+            it.setToolTip(self._describe(self.profiles[name]))
+            self.prof_list.addItem(it)
+            if name == cur:
+                self.prof_list.setCurrentItem(it)
+        self.prof_list.blockSignals(False)
+        try:
+            self.prof_list.currentItemChanged.disconnect()
+        except TypeError:
+            pass
+        self.prof_list.currentItemChanged.connect(lambda *_: self._prof_buttons())
+        self._prof_buttons()
+        self.on_profiles_changed()
+
+    @staticmethod
+    def _describe(p):
+        parts = [PRESET_NAMES.get(int(p["preset"]), "?") + " EQ",
+                 f"hear yourself {p.get('st_level')}" if p.get("st_on") else "hear yourself off",
+                 "auto-off never" if not p.get("idle") else f"auto-off {p['idle']} min",
+                 "DND on" if p.get("dnd") else "DND off"]
+        return " · ".join(parts)
+
+    def _prof_buttons(self):
+        has = self.prof_list.currentItem() is not None
+        self.prof_apply.setEnabled(self.connected and has)
+        self.prof_del.setEnabled(has)
+        self.prof_edit.setEnabled(has)
+        self.prof_save.setEnabled(self.connected)
+
+    def apply_profile(self, name):
+        p = self.profiles.get(name)
+        if not p or not self.connected:
+            return
+        self.eq_timer.stop()
+        self.eq_pending = None
+        self.footer.setText(f"Applying profile “{name}”…")
+        self.worker.submit("full", lambda d: d.apply_profile(name, p))
+
+    def _apply_selected(self):
+        it = self.prof_list.currentItem()
+        if it:
+            self.apply_profile(it.text())
+
+    def _save_profile(self):
+        it = self.prof_list.currentItem()
+        name, ok = QInputDialog.getText(self, "Save profile",
+                                        "Name for this profile\n(it saves the headset's current settings):",
+                                        text=it.text() if it else "")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in self.profiles and QMessageBox.question(
+                self, "Replace profile?", f"Replace the existing profile “{name}”?") != QMessageBox.StandardButton.Yes:
+            return
+        self.footer.setText("Reading current settings…")
+        self.worker.submit("save_profile", lambda d: dict(d.full(), _name=name))
+
+    def store_profile(self, s):
+        name = s["_name"]
+        self.profiles[name] = dict(preset=s["preset"], eq=s["eq"], st_on=s["st_on"],
+                                   st_level=s["st_level"], idle=s["idle"], dnd=s["dnd"])
+        save_profiles(self.profiles)
+        self._fill_profiles()
+        found = self.prof_list.findItems(name, Qt.MatchFlag.MatchExactly)
+        if found:
+            self.prof_list.setCurrentItem(found[0])
+        self.footer.setText(f"Saved profile “{name}”")
+
+    def _profile_dialog(self, title, name="", p=None, old_name=None):
+        dlg = ProfileDialog(self, title, name, p)
+        while dlg.exec() == QDialog.DialogCode.Accepted:
+            new = dlg.result_name
+            if new != old_name and new in self.profiles and QMessageBox.question(
+                    self, "Replace profile?", f"A profile called “{new}” already exists. Replace it?") \
+                    != QMessageBox.StandardButton.Yes:
+                continue
+            if old_name and old_name != new:
+                self.profiles.pop(old_name, None)
+            self.profiles[new] = dlg.result
+            save_profiles(self.profiles)
+            self._fill_profiles()
+            found = self.prof_list.findItems(new, Qt.MatchFlag.MatchExactly)
+            if found:
+                self.prof_list.setCurrentItem(found[0])
+            self.footer.setText(f"Saved profile “{new}”. Double-click it to apply.")
+            return
+
+    def _add_profile(self):
+        # start from what the headset is set to now, if we know it
+        s = self.last_state
+        start = dict(preset=s["preset"], eq=s["eq"], st_on=s["st_on"], st_level=s["st_level"],
+                     idle=s["idle"], dnd=s["dnd"]) if s else None
+        self._profile_dialog("New profile", "", start)
+
+    def _edit_profile(self):
+        it = self.prof_list.currentItem()
+        if it and it.text() in self.profiles:
+            self._profile_dialog("Edit profile", it.text(), self.profiles[it.text()], old_name=it.text())
+
+    def _delete_profile(self):
+        it = self.prof_list.currentItem()
+        if not it:
+            return
+        name = it.text()
+        if QMessageBox.question(self, "Delete profile?", f"Delete the profile “{name}”?\n"
+                                "(This only removes the saved profile, not anything on the headset.)") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.profiles.pop(name, None)
+        save_profiles(self.profiles)
+        self._fill_profiles()
+        self.footer.setText(f"Deleted profile “{name}”")
+
+    # -- appearance -------------------------------------------------------------
+    def open_appearance(self):
+        if not hasattr(self, "_appearance"):
+            self._appearance = AppearanceDialog(self)
+        self._appearance.load()
+        self._appearance.show()
+        self._appearance.raise_()
+
+    def apply_appearance(self):
+        self.setStyleSheet(STYLE + dynamic_style())
+        self.title_glow.setColor(QColor(*ui()["glow"]))
+        self.bg.apply_settings()
+        self.update()
+
+    def _pill(self, text, fn):
+        b = QPushButton(text)
+        b.setObjectName("pill")
+        b.setCheckable(fn is not None)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        if fn:
+            b.clicked.connect(fn)
+        return b
+
+    def _choose_preset(self, code):
+        self.eq_timer.stop()
+        self.eq_pending = None
+        self._mark_preset(code)
+        self.footer.setText(f"Switching to {PRESET_NAMES[code]}…")
+        self.worker.submit("eq", lambda d: d.set_preset(code))
+
+    def _mark_preset(self, code):
+        self.cur_preset = code
+        for c, b in self.preset_btns.items():
+            b.setChecked(c == code)
+        es = 0xFA <= code <= 0xFE
+        self.esports_btn.setText((PRESET_NAMES[code] if es else "Esports") + " ▾")
+        self.esports_btn.setCheckable(True)
+        self.esports_btn.setChecked(es)
+
+    def _dnd_toggled(self, on):
+        self.footer.setText("Saving do-not-disturb…")
+        self.worker.submit("dnd", lambda d: d.set_dnd(on))
+
+    def show_dnd(self, s):
+        self.dnd_switch.setChecked(s["dnd"])
+        if "battery" not in s:
+            self.footer.setText("Bluetooth do-not-disturb " + ("on" if s["dnd"] else "off") +
+                                " · saved " + time.strftime("%H:%M:%S"))
+
+    def _choose_idle(self, minutes):
+        self._mark_idle(minutes)
+        self.footer.setText("Saving auto power-off…")
+        self.worker.submit("idle", lambda d: d.set_idle(minutes))
+
+    def _mark_idle(self, minutes):
+        for m, b in self.idle_btns.items():
+            b.setChecked(m == minutes)
+
+    def show_idle(self, s):
+        self._mark_idle(s["idle"])
+        if "battery" not in s:
+            self.footer.setText(("Auto power-off: never" if s["idle"] == 0 else
+                                 f"Auto power-off: {s['idle']} minutes") + " · saved " + time.strftime("%H:%M:%S"))
+
+    def _eq_controls(self):
+        on = self.connected and self.is_custom
+        for b in list(self.preset_btns.values()) + [self.esports_btn] + list(self.idle_btns.values()):
+            b.setEnabled(self.connected)
+        self.dnd_switch.setEnabled(self.connected)
+        self._prof_buttons()
+        self.eq.set_editable(on)
+        self.eq_flat.setEnabled(on)
+        self.eq_restore.setEnabled(on and os.path.exists(EQ_BACKUP))
+
+    def _eq_edited(self, bands):
+        self.eq_pending = bands
+        self.eq_timer.start()
+
+    def _eq_set(self, bands):
+        self.eq.set_eq(bands)
+        self._eq_edited(list(bands))
+
+    def _eq_restore(self):
+        try:
+            import json
+            with open(EQ_BACKUP) as f:
+                bands = json.load(f)["bands_db"]
+            if len(bands) == 10:
+                self._eq_set(bands)
+                self.footer.setText("Restored your original EQ")
+        except (OSError, ValueError, KeyError) as e:
+            self.footer.setText(f"Couldn't read the EQ backup: {e}")
+
+    def _send_eq(self):
+        bands, self.eq_pending = self.eq_pending, None
+        if bands is not None:
+            self.footer.setText("Saving EQ to the headset…")
+            self.worker.submit("eq", lambda d: d.set_eq(bands))
+
+    def show_eq(self, s):
+        name = PRESET_NAMES.get(s["preset"], f"Preset 0x{s['preset']:02x}")
+        self._mark_preset(s["preset"])
+        self.is_custom = s["preset"] == 0xFF
+        if self.eq_pending is None and not self.eq_timer.isActive():
+            self.eq.set_eq(s["eq"], name if s["preset"] in (0x07, 0x08, 0x09) else None)
+        self.eq_hint.setText("Drag the dots up or down (or scroll over them). Saved on the headset."
+                             if self.is_custom else
+                             f"{name} is a preset. Pick Custom to shape your own curve.")
+        self._eq_controls()
+        if s.get("refused"):
+            self.footer.setText("EQ not saved: the headset isn't on the Custom preset")
+        elif s.get("msg"):
+            self.footer.setText(s["msg"] + " · " + time.strftime("%H:%M:%S"))
+
+    def _st_toggled(self, on):
+        self.st_slider.setEnabled(on)
+        lvl = self.st_slider.value()
+        self.worker.submit("sidetone", lambda d: d.set_sidetone(on, lvl))
+
+    def _st_level_changed(self, v):
+        self.st_val.setText(str(v))
+        if not self._updating and self.st_switch.isChecked():
+            self.st_timer.start()
+
+    _updating = False
+
+    def _send_level(self):
+        lvl = self.st_slider.value()
+        self.worker.submit("sidetone", lambda d: d.set_sidetone(True, lvl))
+
+    def refresh_full(self):
+        self.worker.submit("full", lambda d: d.full())
+
+    # -- updates from the headset ---------------------------------------------
+    def show_quick(self, s):
+        self.orb.set_level(s["battery"], s["charging"])
+        self.batt_text.setText("Charging" if s["charging"] else "On battery")
+        set_chip(self.mute_chip, "Mic muted" if s["muted"] else "Mic live", "muted" if s["muted"] else "")
+        self.footer.setText("Updated " + time.strftime("%H:%M:%S"))
+
+    def show_sidetone(self, s):
+        self._updating = True
+        self.st_switch.setChecked(s["st_on"])
+        if 1 <= s["st_level"] <= ST_MAX:
+            self.st_slider.setValue(s["st_level"])
+        self.st_val.setText(str(s["st_level"]))
+        self._updating = False
+        self.st_slider.setEnabled(s["st_on"] and self.st_switch.isEnabled())
+
+    def show_full(self, s):
+        self.show_quick(s)
+        self.show_sidetone(s)
+        self.fw_text.setText(f"Firmware {s['firmware']}")
+        self.last_state = dict(s)
+        self._backup_eq_once(s)
+        self.show_eq(s)
+        self.show_idle(s)
+        self.show_dnd(s)
+
+    def _backup_eq_once(self, s):
+        """First time we see the headset on Custom, keep a copy of that curve so
+        "Restore my original" can always bring it back."""
+        if os.path.exists(EQ_BACKUP) or s.get("preset") != 0xFF or len(s.get("eq") or []) != 10:
+            return
+        try:
+            _save_json(EQ_BACKUP, {"saved": time.strftime("%Y-%m-%d"), "firmware": s.get("firmware"),
+                                   "preset": "Custom (0xff)", "bands_hz": list(EQ_BANDS),
+                                   "bands_db": list(s["eq"])})
+            self._eq_controls()
+        except OSError:
+            pass
+
+    def show_link(self, state):
+        text = {"ok": ("Connected", ""), "off": ("Headset off", "grey"),
+                "nodongle": ("Dongle not plugged in", "grey"),
+                "noperm": ("No USB permission", "muted"), "error": ("Error", "muted")}[state]
+        set_chip(self.link_chip, *text)
+        self._set_controls(state == "ok")
+        if state != "ok":
+            self.orb.set_level(None, False)
+            self.batt_text.setText(text[0])
+
+    def closeEvent(self, e):
+        e.ignore()
+        self.hide()
+
+
+# ============================================================================
+# App
+# ============================================================================
+
+class App:
+    def __init__(self, qapp, start_hidden):
+        self.qapp = qapp
+        self.worker = Worker()
+        self.win = Window(self.worker)
+        self.state = None
+        self.link = None
+        self.warned = False
+        self.last = (None, False)
+
+        self.tray = QSystemTrayIcon(tray_icon(None, False))
+        self.tray.setToolTip("Headset battery")
+        menu = QMenu()
+        a_open = QAction("Open SharkControl", menu)
+        a_open.triggered.connect(self.show_window)
+        a_ref = QAction("Refresh", menu)
+        a_ref.triggered.connect(self.win.refresh_full)
+        a_quit = QAction("Quit", menu)
+        a_quit.triggered.connect(qapp.quit)
+        menu.addAction(a_open)
+        self.prof_menu = menu.addMenu("Profiles")
+        menu.addAction(a_ref)
+        menu.addSeparator()
+        menu.addAction(a_quit)
+        self.menu = menu
+        self.win.on_profiles_changed = self._rebuild_prof_menu
+        self._rebuild_prof_menu()
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_click)
+        self.tray.show()
+
+        self.worker.result.connect(self._result)
+        self.worker.link.connect(self._link)
+
+        self.poll = QTimer()
+        self.poll.timeout.connect(self._poll)
+        self.poll.start(30_000)
+        self.ticks = 0
+
+        self.server = QLocalServer()
+        QLocalServer.removeServer(SOCK)
+        self.server.listen(SOCK)
+        self.server.newConnection.connect(self._other_instance)
+
+        self.win.refresh_full()
+        if not start_hidden:
+            self.show_window()
+
+    def _rebuild_prof_menu(self):
+        self.prof_menu.clear()
+        names = sorted(self.win.profiles, key=str.lower)
+        if not names:
+            a = self.prof_menu.addAction("No profiles saved yet")
+            a.setEnabled(False)
+        for n in names:
+            a = self.prof_menu.addAction(n)
+            a.triggered.connect(lambda _=False, name=n: self.win.apply_profile(name))
+
+    def _other_instance(self):
+        c = self.server.nextPendingConnection()
+        if c:
+            c.close()
+        self.show_window()
+
+    def show_window(self):
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
+        self.win.refresh_full()
+
+    def _tray_click(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.win.isVisible():
+                self.win.hide()
+            else:
+                self.show_window()
+
+    def _poll(self):
+        # every 30 s while the window is open, every 2 min in the tray
+        self.ticks += 1
+        if self.win.isVisible() or self.ticks % 4 == 0:
+            self.worker.submit("quick", lambda d: d.quick())
+
+    def _result(self, kind, s):
+        if self.win.last_state is not None and kind != "full":
+            self.win.last_state.update({k: v for k, v in s.items() if k in self.win.last_state})
+        if kind == "full":
+            self.win.show_full(s)
+        elif kind == "quick":
+            self.win.show_quick(s)
+        elif kind == "sidetone":
+            self.win.show_sidetone(s)
+        elif kind == "eq":
+            self.win.show_eq(s)
+        elif kind == "idle":
+            self.win.show_idle(s)
+        elif kind == "dnd":
+            self.win.show_dnd(s)
+        elif kind == "save_profile":
+            self.win.show_full(s)
+            self.win.store_profile(s)
+        if "battery" in s:
+            self._tray_update(s["battery"], s["charging"])
+
+    def _link(self, state):
+        prev, self.link = self.link, state
+        self.win.show_link(state)
+        if state != "ok":
+            self._tray_update(None, False, state)
+        elif prev not in (None, "ok"):
+            self.win.refresh_full()
+
+    def _tray_update(self, pct, charging, state="ok"):
+        if (pct, charging) != self.last:
+            self.tray.setIcon(tray_icon(pct, charging))
+            self.last = (pct, charging)
+        if pct is None:
+            msg = {"off": "headset off", "nodongle": "dongle not plugged in",
+                   "noperm": "no USB permission"}.get(state, "not connected")
+            self.tray.setToolTip(f"Headset battery: {msg}")
+            return
+        self.tray.setToolTip(f"Headset battery: {pct}%" + (" (charging)" if charging else ""))
+        if pct <= LOW and not charging and not self.warned:
+            self.warned = True
+            self.tray.showMessage("Headset battery low", f"Only {pct}% left. Time to charge!",
+                                  QSystemTrayIcon.MessageIcon.Warning, 10000)
+        elif charging or pct > LOW + 5:
+            self.warned = False
+
+
+SOCK = f"sharkcontrol-{os.getuid()}"
+
+
+def main():
+    qapp = QApplication(sys.argv)
+    qapp.setApplicationName("SharkControl")
+    qapp.setDesktopFileName("sharkcontrol")
+    qapp.setQuitOnLastWindowClosed(False)
+
+    # already running? just bring its window up
+    s = QLocalSocket()
+    s.connectToServer(SOCK)
+    if s.waitForConnected(300):
+        s.disconnectFromServer()
+        return 0
+
+    _app = App(qapp, start_hidden="--tray" in sys.argv)
+    return qapp.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

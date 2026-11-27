@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Show the battery level of a Razer BlackShark V2 Pro 2.4 (USB 1532:0555).
+
+Talks to the 2.4 GHz dongle over hidraw. Protocol reverse-engineered by the
+OpenRazer community (openrazer PR #2862; vendor page 0xFF00, report 2).
+
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Usage: sharkcontrol-battery           -> "Headset battery: 87% (charging)"
+       sharkcontrol-battery --raw     -> also show raw bytes (for checking)
+       sharkcontrol-battery --notify  -> desktop notification instead of text
+"""
+import glob, os, select, subprocess, sys, time
+
+VID, PID = "00001532", "00000555"
+REPORT_LEN, REPORT_ID = 64, 0x02
+CMD_BATTERY, CMD_CHARGING = 0x21, 0x2A
+
+
+def find_node():
+    for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(d + "/device/uevent") as f:
+                ue = f.read().upper()
+            if f"HID_ID=0003:{VID}:{PID}" not in ue:
+                continue
+            with open(d + "/device/report_descriptor", "rb") as f:
+                desc = f.read()
+            if b"\x06\x00\xff" in desc and b"\x85\x02" in desc:
+                return "/dev/" + os.path.basename(d)
+        except OSError:
+            pass
+    return None
+
+
+def frame(cmd_type, cmd, payload=b""):
+    b = bytearray(REPORT_LEN)
+    b[0], b[1], b[2] = REPORT_ID, 0x80, 8 + len(payload)
+    b[5], b[6], b[7] = ord("P"), ord("A"), 0x08
+    b[9], b[10], b[12] = cmd_type, cmd, len(payload)
+    b[13:13 + len(payload)] = payload
+    return bytes(b)
+
+
+def remote(fd, on):
+    b = bytearray(REPORT_LEN)
+    b[0], b[1], b[2] = REPORT_ID, 0x80, 0x07
+    b[5], b[6], b[7] = ord("P"), ord("A"), 0x0E
+    b[9], b[10], b[11] = 0x02, 0xE1, 1 if on else 0
+    os.write(fd, bytes(b))
+    time.sleep(0.035)
+
+
+def drain(fd):
+    while select.select([fd], [], [], 0)[0]:
+        try:
+            os.read(fd, REPORT_LEN)
+        except BlockingIOError:
+            break
+
+
+def query(fd, cmd):
+    drain(fd)
+    remote(fd, True)
+    try:
+        for _ in range(3):
+            remote(fd, True)
+            os.write(fd, frame(0x03, cmd))
+            end = time.monotonic() + 0.15
+            while (left := end - time.monotonic()) > 0:
+                if not select.select([fd], [], [], left)[0]:
+                    break
+                d = os.read(fd, REPORT_LEN)
+                if len(d) > 15 and d[0] == REPORT_ID and d[12] == cmd and d[13] == 0x01:
+                    return d
+        return None
+    finally:
+        remote(fd, False)
+
+
+def notify(msg, urgent=False):
+    args = ["notify-send", "-a", "Headset", "-i", "audio-headset"]
+    if urgent:
+        args += ["-u", "critical"]
+    subprocess.run(args + ["Headset battery", msg])
+
+
+def main():
+    raw = "--raw" in sys.argv
+    note = "--notify" in sys.argv
+    out = notify if note else (lambda m, urgent=False: print(m))
+
+    node = find_node()
+    if not node:
+        out("Dongle not found (is it plugged in?)")
+        return 2
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    except PermissionError:
+        out(f"No permission to open {node}; the udev rule isn't installed yet.")
+        return 3
+    try:
+        b = query(fd, CMD_BATTERY)
+        if b is None:
+            out("Headset is off or out of range.")
+            return 1
+        c = query(fd, CMD_CHARGING)
+    finally:
+        os.close(fd)
+
+    pct = b[15]
+    charging = bool(c and c[15])
+    msg = f"{pct}%" + (" (charging)" if charging else "")
+    if raw:
+        msg += f"\n  battery reply: {b[:20].hex(' ')}\n  charging reply: {c[:20].hex(' ') if c else 'none'}"
+    out(msg if note else "Headset battery: " + msg, urgent=(pct <= 15 and not charging))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

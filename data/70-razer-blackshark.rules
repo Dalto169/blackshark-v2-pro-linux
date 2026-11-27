@@ -1,0 +1,3 @@
+# Give the logged-in user access to the Razer BlackShark V2 Pro 2.4 GHz dongle's
+# vendor control interface (battery and settings). No kernel driver is installed.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0555", TAG+="uaccess"
