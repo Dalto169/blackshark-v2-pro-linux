@@ -16,7 +16,8 @@ in a tray icon and a themeable settings window.
 
 **Battery**
 - Battery percentage in the system tray, colour-coded green, orange or red, with a ⚡ while charging
-- Low-battery pop-up at 15%
+  and a ✓ once it's fully charged
+- Low-battery pop-up at 15%, and a one-time "fully charged, you can unplug it" pop-up
 - `sharkcontrol-battery`, a command-line battery check (`--notify` for a desktop pop-up, `--raw` for debugging)
 
 **Headset settings** (saved on the headset itself)

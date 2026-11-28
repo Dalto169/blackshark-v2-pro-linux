@@ -387,7 +387,9 @@ class Device:
 
     # -- high level -----------------------------------------------------------
     def quick(self):
-        return dict(battery=self.qb(Q_BATTERY), charging=bool(self.qb(Q_CHARGING)),
+        pct, chg = self.qb(Q_BATTERY), self.qb(Q_CHARGING)
+        # charging byte: 0 = on battery, 1 = charging, 2 = plugged in and fully charged
+        return dict(battery=pct, charging=bool(chg), full=chg == 2 or (bool(chg) and pct >= 100),
                     muted=bool(self.qb(Q_MUTE)))
 
     def sidetone(self):
@@ -564,7 +566,7 @@ def glossy_orb(p, c, r, top, bottom):
     p.drawEllipse(QRectF(c.x() - r * 0.7, c.y() - r * 0.92, r * 1.4, r * 0.95))
 
 
-def tray_icon(pct, charging):
+def tray_icon(pct, charging, full=False):
     S = 64
     pm = QPixmap(S, S)
     pm.fill(Qt.GlobalColor.transparent)
@@ -577,7 +579,17 @@ def tray_icon(pct, charging):
     f.setPixelSize(34 if len(label) <= 2 else 24)
     f.setWeight(QFont.Weight.Black)
     outlined_text(p, QRectF(0, -1 if not charging else -5, S, S), label, f, width=4)
-    if charging:
+    if full:
+        tick = QPainterPath()
+        tick.moveTo(24, 52)
+        tick.lineTo(30, 58)
+        tick.lineTo(41, 45)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(10, 60, 100, 200), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(tick)
+        p.setPen(QPen(QColor("#ffffff"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(tick)
+    elif charging:
         f2 = QFont("Sans"); f2.setPixelSize(16); f2.setWeight(QFont.Weight.Black)
         outlined_text(p, QRectF(0, 40, S, 22), "⚡", f2, fill="#fff36b", width=2.5)
     p.end()
@@ -837,11 +849,11 @@ class BatteryOrb(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.pct, self.charging = None, False
+        self.pct, self.charging, self.full = None, False, False
         self.setMinimumSize(190, 190)
 
-    def set_level(self, pct, charging):
-        self.pct, self.charging = pct, charging
+    def set_level(self, pct, charging, full=False):
+        self.pct, self.charging, self.full = pct, charging, full
         self.update()
 
     def paintEvent(self, _):
@@ -915,7 +927,11 @@ class BatteryOrb(QWidget):
         f.setWeight(QFont.Weight.Black)
         label = "--" if self.pct is None else f"{self.pct}%"
         outlined_text(p, QRectF(c.x() - r, c.y() - r * 0.45, 2 * r, r * 0.8), label, f, width=5)
-        if self.charging:
+        if self.full:
+            f.setPixelSize(int(r * 0.2))
+            outlined_text(p, QRectF(c.x() - r, c.y() + r * 0.3, 2 * r, r * 0.35), "✓ fully charged", f,
+                          fill="#ffffff", width=3.5)
+        elif self.charging:
             f.setPixelSize(int(r * 0.24))
             outlined_text(p, QRectF(c.x() - r, c.y() + r * 0.3, 2 * r, r * 0.35), "⚡ charging", f,
                           fill="#fff7a0", width=3.5)
@@ -1907,8 +1923,9 @@ class Window(QWidget):
 
     # -- updates from the headset ---------------------------------------------
     def show_quick(self, s):
-        self.orb.set_level(s["battery"], s["charging"])
-        self.batt_text.setText("Charging" if s["charging"] else "On battery")
+        full = s.get("full", False)
+        self.orb.set_level(s["battery"], s["charging"], full)
+        self.batt_text.setText("Fully charged" if full else "Charging" if s["charging"] else "On battery")
         set_chip(self.mute_chip, "Mic muted" if s["muted"] else "Mic live", "muted" if s["muted"] else "")
         self.footer.setText("Updated " + time.strftime("%H:%M:%S"))
 
@@ -1971,7 +1988,8 @@ class App:
         self.state = None
         self.link = None
         self.warned = False
-        self.last = (None, False)
+        self.last = (None, False, False)
+        self.saw_charging = False
 
         self.tray = QSystemTrayIcon(tray_icon(None, False))
         self.tray.setToolTip("Headset battery")
@@ -2065,7 +2083,7 @@ class App:
             self.win.show_full(s)
             self.win.store_profile(s)
         if "battery" in s:
-            self._tray_update(s["battery"], s["charging"])
+            self._tray_update(s["battery"], s["charging"], full=s.get("full", False))
 
     def _link(self, state):
         prev, self.link = self.link, state
@@ -2075,16 +2093,26 @@ class App:
         elif prev not in (None, "ok"):
             self.win.refresh_full()
 
-    def _tray_update(self, pct, charging, state="ok"):
-        if (pct, charging) != self.last:
-            self.tray.setIcon(tray_icon(pct, charging))
-            self.last = (pct, charging)
+    def _tray_update(self, pct, charging, state="ok", full=False):
+        if (pct, charging, full) != self.last:
+            self.tray.setIcon(tray_icon(pct, charging, full))
+            self.last = (pct, charging, full)
         if pct is None:
             msg = {"off": "headset off", "nodongle": "dongle not plugged in",
                    "noperm": "no USB permission"}.get(state, "not connected")
             self.tray.setToolTip(f"Headset battery: {msg}")
             return
-        self.tray.setToolTip(f"Headset battery: {pct}%" + (" (charging)" if charging else ""))
+        self.tray.setToolTip(f"Headset battery: {pct}%" +
+                             (" (fully charged)" if full else " (charging)" if charging else ""))
+        # tell you once when a charge you were watching finishes
+        if charging and not full:
+            self.saw_charging = True
+        elif full and self.saw_charging:
+            self.saw_charging = False
+            self.tray.showMessage("Headset fully charged", "Your headset is at 100%. You can unplug it now.",
+                                  QSystemTrayIcon.MessageIcon.Information, 10000)
+        elif not charging:
+            self.saw_charging = False
         if pct <= LOW and not charging and not self.warned:
             self.warned = True
             self.tray.showMessage("Headset battery low", f"Only {pct}% left. Time to charge!",

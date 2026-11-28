@@ -109,8 +109,11 @@ def main():
         os.close(fd)
 
     pct = b[15]
-    charging = bool(c and c[15])
-    msg = f"{pct}%" + (" (charging)" if charging else "")
+    # charging byte: 0 = on battery, 1 = charging, 2 = plugged in and fully charged
+    chg = c[15] if c else 0
+    charging = bool(chg)
+    full = chg == 2 or (charging and pct >= 100)
+    msg = f"{pct}%" + (" (fully charged)" if full else " (charging)" if charging else "")
     if raw:
         msg += f"\n  battery reply: {b[:20].hex(' ')}\n  charging reply: {c[:20].hex(' ') if c else 'none'}"
     out(msg if note else "Headset battery: " + msg, urgent=(pct <= 15 and not charging))
