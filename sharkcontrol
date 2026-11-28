@@ -2017,7 +2017,7 @@ class App:
 
         self.poll = QTimer()
         self.poll.timeout.connect(self._poll)
-        self.poll.start(30_000)
+        self.poll.start(10_000)
         self.ticks = 0
 
         self.server = QLocalServer()
@@ -2059,9 +2059,9 @@ class App:
                 self.show_window()
 
     def _poll(self):
-        # every 30 s while the window is open, every 2 min in the tray
+        # every 10 s while the window is open, every 30 s in the tray
         self.ticks += 1
-        if self.win.isVisible() or self.ticks % 4 == 0:
+        if self.win.isVisible() or self.ticks % 3 == 0:
             self.worker.submit("quick", lambda d: d.quick())
 
     def _result(self, kind, s):
